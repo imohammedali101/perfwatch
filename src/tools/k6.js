@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { K6_TYPES } from '../presets.js';
-import { validUrl, killTree, runCommand, safeRmSync } from '../util.js';
+import { validUrl, killTree, runCommand, safeRmSync, fetchWithTimeout } from '../util.js';
+import { trackChild } from './procs.js';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'k6-script.js');
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
@@ -181,8 +183,30 @@ export function parseSummary(data) {
   };
 }
 
+const freePort = () => new Promise((resolve, reject) => {
+  const srv = net.createServer();
+  srv.on('error', reject);
+  srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+});
+
+/**
+ * Asks k6 to stop through its REST API. Unlike a signal, this works the same on every OS and lets k6
+ * run handleSummary, so partial results are kept. Returns false if k6 did not accept the request.
+ */
+async function stopViaApi(address) {
+  try {
+    const res = await fetchWithTimeout(`http://${address}/v1/status`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ data: { type: 'status', id: 'default', attributes: { stopped: true } } }),
+    }, 5000);
+    return res.ok;
+  } catch { return false; }
+}
+
 /** Runs k6. Resolves { ok, error, exitCode, summary }. Never rejects. */
-export function runK6({ plan, k6Path, workDir, control = {}, onProgress = () => {}, onLine = () => {} }) {
+export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = () => {}, onLine = () => {} }) {
+  let address = null;
+  try { address = `127.0.0.1:${await freePort()}`; } catch { /* no API: stop falls back to signals */ }
   return new Promise((resolve) => {
     fs.mkdirSync(workDir, { recursive: true });
     const cfgPath = path.join(workDir, 'k6-config.json');
@@ -192,20 +216,22 @@ export function runK6({ plan, k6Path, workDir, control = {}, onProgress = () => 
 
     let child;
     try {
-      child = spawn(k6Path || 'k6', ['run', '--no-color', SCRIPT], {
+      child = spawn(k6Path || 'k6', ['run', '--no-color', ...(address ? ['--address', address] : []), SCRIPT], {
         env: { ...process.env, PW_CONFIG: cfgPath, PW_SUMMARY: sumPath, K6_NO_USAGE_REPORT: 'true' },
         windowsHide: true,
       });
     } catch (e) { resolve({ ok: false, error: `Could not start k6: ${e.message}` }); return; }
 
+    trackChild(child.pid, true); // found and stopped on the next start if PerfWatch dies mid-test
     let tail = '', stopping = false, done = false;
     const hardLimit = setTimeout(() => stop('Exceeded planned duration by more than 5 minutes'), (plan.seconds + 300) * 1000);
     let stopReason = null;
-    function stop(reason) {
+    async function stop(reason) {
       if (stopping) return;
       stopping = true; stopReason = reason;
-      try { child.kill('SIGINT'); } catch { /* ignore */ }
-      setTimeout(() => killTree(child.pid), 20000);
+      const asked = address && await stopViaApi(address);
+      if (!asked && process.platform !== 'win32') { try { child.kill('SIGINT'); } catch { /* ignore */ } } // graceful on POSIX
+      setTimeout(() => { if (!done) killTree(child.pid); }, asked || process.platform !== 'win32' ? 20000 : 0);
     }
     control.kill = () => stop('Stopped by user');
 
@@ -229,6 +255,7 @@ export function runK6({ plan, k6Path, workDir, control = {}, onProgress = () => 
       if (done) return;
       done = true;
       clearTimeout(hardLimit);
+      trackChild(child.pid, false);
       let summary = null;
       try { summary = parseSummary(JSON.parse(fs.readFileSync(sumPath, 'utf8'))); } catch { /* no summary */ }
       let error = err || null;

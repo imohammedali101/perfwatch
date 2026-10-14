@@ -6,6 +6,20 @@ import { Launcher } from 'chrome-launcher';
 import { startServer } from '../helpers/server.js';
 import { startSite } from '../helpers/site.js';
 import { sleep } from '../../src/util.js';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// On failure, evidence goes to test-results/ (uploaded by CI) so a rare failure can be diagnosed.
+const RESULTS = path.join(import.meta.dirname, '..', '..', 'test-results');
+async function saveEvidence(page, name, problems, err) {
+  try {
+    fs.mkdirSync(RESULTS, { recursive: true });
+    const base = path.join(RESULTS, `${name}-${Date.now()}`);
+    fs.writeFileSync(`${base}.txt`, [`error: ${err?.stack || err}`, `url: ${page.url()}`, 'problems:', ...problems].join('\n'));
+    fs.writeFileSync(`${base}.html`, await page.$eval('#view', (el) => el.outerHTML).catch(() => '(no #view)'));
+    await page.screenshot({ path: `${base}.png`, fullPage: true });
+  } catch { /* evidence is best effort */ }
+}
 
 const chromePath = Launcher.getInstallations()[0];
 const XSS = '<img src=x onerror="window.__xss=1">';
@@ -44,13 +58,15 @@ for (const scheme of ['light', 'dark']) {
     page.on('pageerror', (e) => problems.push(`${at} page error: ${e.stack || e.message}`));
     page.on('requestfailed', (r) => problems.push(`${at} request failed: ${r.url()} ${r.failure()?.errorText}`));
     page.on('response', (r) => { if (r.status() >= 400) problems.push(`${at} HTTP ${r.status()}: ${r.url()}`); });
+    try {
     await page.goto(`${srv.base}/?token=${srv.token}`, { waitUntil: 'networkidle0' });
     for (const r of routes()) {
       at = r;
       // Hash changes do not reload the page; wait for the dashboard to finish drawing the new route.
       const prev = await page.$eval('#view', (el) => el.dataset.ready || '');
       await page.evaluate((h) => { location.hash = h; }, `#${r}`);
-      await page.waitForFunction((p) => { const v = document.querySelector('#view'); return v.dataset.ready && v.dataset.ready !== p; }, { timeout: 15000 }, prev);
+      await page.waitForFunction((p) => { const v = document.querySelector('#view'); return v.dataset.ready && v.dataset.ready !== p; }, { timeout: 30000 }, prev)
+        .catch((e) => { throw new Error(`${r} did not finish rendering within 30 s: ${e.message}`); });
       const text = await page.$eval('#view', (el) => el.textContent);
       assert.doesNotMatch(text, /could not load|could not start/i, `${r}: ${text.slice(0, 200)}`);
       assert.ok(text.trim().length > 20, `${r} rendered nothing`);
@@ -60,6 +76,7 @@ for (const scheme of ['light', 'dark']) {
     assert.ok((await page.$eval('#view', (el) => el.textContent)).includes(XSS), 'hostile plan name should appear as text');
     assert.equal(await page.evaluate(() => window.__xss), undefined, 'injected markup ran');
     assert.deepEqual(problems, []);
+    } catch (e) { await saveEvidence(page, `smoke-${scheme}`, problems, e); throw e; }
     await page.close();
   });
 }

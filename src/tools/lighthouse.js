@@ -1,14 +1,14 @@
-import { fork, execFileSync } from 'node:child_process';
+import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEVICES, NETWORKS } from '../presets.js';
 import { DIRS } from '../db.js';
-import { killTree, isAlive, safeRm, safeRmSync } from '../util.js';
+import { killTree, safeRm } from '../util.js';
+import { trackChild } from './procs.js';
 
 // PERFWATCH_LH_CHILD swaps in a scripted stand-in (tests) that speaks the same IPC protocol.
 const CHILD = process.env.PERFWATCH_LH_CHILD || path.join(path.dirname(fileURLToPath(import.meta.url)), 'lh-child.js');
-const PID_FILE = path.join(DIRS.tmp, 'chrome-pids.json');
 
 export function buildConfig(deviceId, networkId, method = 'simulate') {
   const d = DEVICES[deviceId];
@@ -37,46 +37,6 @@ export function buildConfig(deviceId, networkId, method = 'simulate') {
   };
 }
 
-function trackPid(pid, add) {
-  let pids = [];
-  try { pids = JSON.parse(fs.readFileSync(PID_FILE, 'utf8')); } catch { /* none */ }
-  pids = add ? [...new Set([...pids, pid])] : pids.filter((p) => p !== pid);
-  try { fs.writeFileSync(PID_FILE, JSON.stringify(pids)); } catch { /* best effort */ }
-}
-
-// Kill Chrome processes left behind by a crash. Only kills processes that were
-// started with our own profile folder, so a reused PID is never touched.
-export function cleanupOrphanChrome(logFn = () => {}) {
-  let pids = [];
-  try { pids = JSON.parse(fs.readFileSync(PID_FILE, 'utf8')); } catch { return; }
-  const alive = pids.filter((p) => Number.isInteger(p) && p > 0 && isAlive(p));
-  const cmds = commandLines(alive);
-  for (const pid of alive) {
-    if (cmds.get(pid)?.includes('perfwatch-chrome-')) { killTree(pid); logFn(`Killed leftover Chrome process ${pid}`); }
-  }
-  try { fs.writeFileSync(PID_FILE, '[]'); } catch { /* ignore */ }
-  for (const name of fs.readdirSync(DIRS.tmp)) {
-    if (name.startsWith('perfwatch-chrome-')) safeRmSync(path.join(DIRS.tmp, name));
-  }
-}
-
-/** Command line of each PID (missing if the process is gone or cannot be read). */
-function commandLines(pids) {
-  const out = new Map();
-  if (!pids.length) return out;
-  try {
-    if (process.platform === 'win32') {
-      const filter = pids.map((p) => `ProcessId=${p}`).join(' OR ');
-      const text = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
-      for (const line of text.split(/\r?\n/)) { const i = line.indexOf('\t'); if (i > 0) out.set(Number(line.slice(0, i)), line.slice(i + 1)); }
-    } else {
-      for (const pid of pids) { try { out.set(pid, execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })); } catch { /* gone */ } }
-    }
-  } catch { /* cannot inspect processes: kill nothing */ }
-  return out;
-}
-
 /**
  * Runs one audit. Resolves to { ok, error, metrics, env }. Never rejects.
  * `control.kill()` is attached so a Stop request can end the run immediately.
@@ -97,7 +57,7 @@ export function runLighthouse({ url, deviceId, networkId, method, outPath, chrom
     let stderr = '';
     child.stderr.on('data', (b) => { stderr = (stderr + b.toString()).slice(-2000); });
     child.on('message', (m) => {
-      if (m?.type === 'chrome') { chromePid = m.pid; trackPid(chromePid, true); }
+      if (m?.type === 'chrome') { chromePid = m.pid; trackChild(chromePid, true); }
       if (m?.type === 'done') result = m;
     });
 
@@ -106,7 +66,7 @@ export function runLighthouse({ url, deviceId, networkId, method, outPath, chrom
       finished = true;
       clearTimeout(timer);
       killTree(child.pid);
-      if (chromePid) { killTree(chromePid); trackPid(chromePid, false); }
+      if (chromePid) { killTree(chromePid); trackChild(chromePid, false); }
       setTimeout(() => { safeRm(userDataDir); safeRm(jobFile); }, 1500);
       if (result) resolve({ ok: !!result.ok, error: result.error || null, metrics: result.metrics, env: result.env });
       else resolve({ ok: false, error: fallbackError || stderr.trim().split('\n').pop() || 'Lighthouse exited without a result' });

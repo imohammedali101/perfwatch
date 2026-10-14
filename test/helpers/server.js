@@ -40,7 +40,7 @@ export async function startServer({ dataDir = fs.mkdtempSync(path.join(os.tmpdir
     return { status: res.status, headers: res.headers, text, json };
   };
   const stop = (signal = 'SIGTERM') => new Promise((resolve) => {
-    if (child.exitCode !== null) return resolve();
+    if (child.exitCode !== null || child.signalCode !== null) return resolve(); // already exited (or killed by a signal)
     child.once('exit', () => resolve());
     child.kill(signal);
   });

@@ -6,7 +6,8 @@ import { createRequire } from 'node:module';
 import { Launcher } from 'chrome-launcher';
 import { all, get, run, tx, now, parse, log, getSettings, setMeta, usage, DATA_DIR, DIRS, SCHEMA_VERSION } from './db.js';
 import { DEVICES, NETWORKS } from './presets.js';
-import { runLighthouse, cleanupOrphanChrome } from './tools/lighthouse.js';
+import { runLighthouse } from './tools/lighthouse.js';
+import { cleanupOrphans } from './tools/procs.js';
 import { runPsi, getCrux } from './tools/google.js';
 import { normalizeProfile, buildPlan, runK6, k6Version } from './tools/k6.js';
 import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
@@ -78,7 +79,7 @@ export function recoverOnStartup() {
     abandonBatch(b.id, 'interrupted', 'The app stopped while this batch was running. Results up to that point are kept.');
     log(b.id, 'warn', 'Marked as interrupted after restart');
   }
-  cleanupOrphanChrome((m) => log(null, 'warn', m));
+  cleanupOrphans((m) => log(null, 'warn', m));
 }
 
 export function startRunner() {

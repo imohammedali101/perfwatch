@@ -173,14 +173,15 @@ test('a crash inside the runner leaves no step looking busy', async () => {
   assert.deepEqual(all("SELECT status FROM steps WHERE batch_id = ? AND status IN ('running', 'pending')", id), []);
 });
 
-test('restart recovery: running batches become interrupted and leftover Chrome is killed', async () => {
+test('restart recovery: running batches become interrupted and leftover Chrome and k6 are killed', async () => {
   const id = Number(run(`INSERT INTO batches(name, kind, trigger, status, config, created_at) VALUES ('r', 'audit', 'manual', 'running', '{}', ?)`, now()).lastInsertRowid);
   run("INSERT INTO steps(batch_id, seq, tool, label, status) VALUES (?, 0, 'lighthouse', 'a', 'running')", id);
   run("INSERT INTO steps(batch_id, seq, tool, label, status) VALUES (?, 1, 'lighthouse', 'b', 'pending')", id);
   // An orphaned "Chrome" from a previous crash, recognisable by its profile folder argument.
   const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)', path.join(DIRS.tmp, 'perfwatch-chrome-orphan')], { stdio: 'ignore', windowsHide: true });
+  const k6orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)', 'run', path.join('src', 'tools', 'k6-script.js')], { stdio: 'ignore', windowsHide: true });
   const stranger = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], { stdio: 'ignore', windowsHide: true });
-  fs.writeFileSync(path.join(DIRS.tmp, 'chrome-pids.json'), JSON.stringify([orphan.pid, stranger.pid]));
+  fs.writeFileSync(path.join(DIRS.tmp, 'chrome-pids.json'), JSON.stringify([orphan.pid, k6orphan.pid, stranger.pid]));
   await sleep(300);
   try {
     recoverOnStartup();
@@ -188,6 +189,7 @@ test('restart recovery: running batches become interrupted and leftover Chrome i
     assert.deepEqual(steps(id, 'lighthouse').map((s) => s.status), ['interrupted', 'skipped']);
     await sleep(500);
     assert.equal(isAlive(orphan.pid), false, 'orphaned Chrome should be killed');
+    assert.equal(isAlive(k6orphan.pid), false, 'an orphaned k6 load test should be killed');
     assert.equal(isAlive(stranger.pid), true, 'a process without our profile folder must never be killed');
-  } finally { orphan.kill('SIGKILL'); stranger.kill('SIGKILL'); }
+  } finally { orphan.kill('SIGKILL'); k6orphan.kill('SIGKILL'); stranger.kill('SIGKILL'); }
 });
