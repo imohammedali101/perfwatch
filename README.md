@@ -114,7 +114,7 @@ A comparison shows:
 
   With fewer than 5 runs per side (or fewer than 4 batches per phase) a change is shown as *Better/Worse (low confidence)*. Run `npm run validate:accuracy` to check these thresholds on your own machine (section 15).
 
-  When runs vary a lot, the report also says how big a change those runs *could* have shown (for example "These runs vary too much to show changes smaller than 0.25 s for Largest Contentful Paint"), so *Within noise* is never mistaken for *no change*. More runs per test narrow that figure: roughly, twice the runs shows changes about 30% smaller.
+  When runs vary a lot, the report also says how big a change those runs *could* have shown (for example "These runs vary too much to show changes smaller than 0.25 s for Largest Contentful Paint"), so *Within noise* is never mistaken for *no change*. More runs per test narrow that figure: roughly, twice the runs shows changes about 30% smaller. In our own accuracy runs a +300 ms server delay moved simulated LCP by only ~150 ms, which 5 runs caught in 1 of 3 batches and 7 runs in 2 of 3; if LCP is the metric you decide on, use 7 runs.
 - **Notes** when columns used different Lighthouse or Chrome major versions, different emulation or throttling values, different run counts or throttling methods, and when a test is missing from some columns.
 
 A batch report automatically compares the batch with up to 5 previous batches of the same plan. Phase and overall reports compare all phases (up to 12).

@@ -130,12 +130,19 @@ function migrate() {
 migrate();
 
 // ---------- query helpers ----------
+// Prepared statements are reused. Some SQL text varies (IN lists sized by batch count, LIMIT n),
+// so the cache is capped to keep memory bounded on long-running installs; least recently used go first.
 const cache = new Map();
-const stmt = (sql) => {
+const CACHE_MAX = 200;
+export const stmt = (sql) => {
   let s = cache.get(sql);
-  if (!s) { s = db.prepare(sql); cache.set(sql, s); }
+  if (s) { cache.delete(sql); cache.set(sql, s); return s; }
+  s = db.prepare(sql);
+  cache.set(sql, s);
+  if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
   return s;
 };
+export const stmtCacheSize = () => cache.size;
 export const all = (sql, ...p) => stmt(sql).all(...p);
 export const get = (sql, ...p) => stmt(sql).get(...p);
 export const run = (sql, ...p) => stmt(sql).run(...p);

@@ -81,10 +81,15 @@ INCONCLUSIVE: ${rows.length} samples over ${rows.at(-1)?.minute ?? 0} min. Run a
   process.exit(2);
 }
 {
-  const rss = slopePerHour('rss_mb'), heap = slopePerHour('heap_mb'), res = slopePerHour('active_resources');
+  const rss = slopePerHour('rss_mb'), heap = slopePerHour('heap_mb');
   if (rss.rel > 0.01) fails.push(`memory (RSS) still growing ${(rss.rel * 100).toFixed(2)}%/h in the second half`);
   if (heap.rel > 0.01) fails.push(`JS heap still growing ${(heap.rel * 100).toFixed(2)}%/h in the second half`);
-  if (res.abs > 0.5) fails.push(`open handles growing ${res.abs.toFixed(2)}/h`);
+  // Open handles swing with whatever the in-flight batch is doing, so a trend line is mostly noise.
+  // A leak raises the floor: the minimum in the last quarter must not exceed the second quarter's.
+  const q = Math.floor(rows.length / 4);
+  const floor = (part) => Math.min(...part.map((r) => r.active_resources));
+  const floorMid = floor(rows.slice(q, 2 * q)), floorEnd = floor(rows.slice(3 * q));
+  if (floorEnd > floorMid + 2) fails.push(`open handles leak: the floor rose from ${floorMid} to ${floorEnd}`);
   const firstMaxTmp = Math.max(...rows.slice(0, Math.floor(rows.length / 2)).map((r) => r.tmp_entries));
   if (rows.at(-1).tmp_entries > firstMaxTmp + 2) fails.push(`temp folder keeps growing (${rows.at(-1).tmp_entries} entries, first-half max ${firstMaxTmp})`);
   const perBatch = (a, b) => (b.db_mb - a.db_mb) / Math.max(1, b.batches_done - a.batches_done);
