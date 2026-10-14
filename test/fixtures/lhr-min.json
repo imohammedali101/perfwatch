@@ -1,0 +1,25 @@
+{
+  "lighthouseVersion": "13.5.0",
+  "requestedUrl": "https://a.test/",
+  "finalDisplayedUrl": "https://a.test/",
+  "fetchTime": "2026-10-01T10:00:00.000Z",
+  "environment": { "benchmarkIndex": 2100, "hostUserAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/141.0.7390.55 Safari/537.36" },
+  "configSettings": { "formFactor": "mobile", "throttlingMethod": "simulate", "throttling": { "rttMs": 150 }, "screenEmulation": { "mobile": true } },
+  "runWarnings": [],
+  "categories": { "performance": { "score": 0.87 } },
+  "audits": {
+    "first-contentful-paint": { "numericValue": 1200.5, "score": 0.9 },
+    "largest-contentful-paint": { "numericValue": 2345.6, "score": 0.8 },
+    "total-blocking-time": { "numericValue": 0, "score": 1 },
+    "cumulative-layout-shift": { "numericValue": 0.012, "score": 1 },
+    "speed-index": { "numericValue": 2500, "score": 0.9 },
+    "interactive": { "numericValue": 3000, "score": 0.9 },
+    "server-response-time": { "numericValue": 180, "score": 1 },
+    "total-byte-weight": { "numericValue": 1024000, "score": 1 },
+    "diagnostics": { "details": { "items": [{ "numRequests": 42 }] } },
+    "render-blocking-resources": { "title": "Eliminate render-blocking resources", "score": 0.3, "scoreDisplayMode": "metricSavings", "displayValue": "Potential savings of 600 ms", "metricSavings": { "LCP": 600, "FCP": 600 } },
+    "unused-javascript": { "title": "Reduce unused JavaScript", "score": 0.5, "scoreDisplayMode": "metricSavings", "metricSavings": { "LCP": 150 } },
+    "uses-http2": { "title": "Info only", "score": 0.2, "scoreDisplayMode": "informative" },
+    "largest-contentful-paint-element": { "title": "LCP element", "score": 0.95, "scoreDisplayMode": "metricSavings" }
+  }
+}

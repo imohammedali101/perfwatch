@@ -1,0 +1,72 @@
+import '../helpers/tmpdata.js';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizePlan, normalizeSchedule, normalizeCrawl, describeSchedule, validTimezone } from '../../src/plans.js';
+import { isAllowedHost, validUrl } from '../../src/util.js';
+
+const S = { regions: [{ id: 'eu' }], defaultTimezone: 'UTC' };
+const ok = { urls: ['https://a.test/'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 5 };
+
+test('normalizePlan: valid plan, totals and estimate', () => {
+  const p = normalizePlan({ ...ok, devices: ['moto-g-power', 'desktop-1350'] }, S);
+  assert.deepEqual(p.errors, []);
+  assert.equal(p.totalRuns, 1 * 2 * 1 * 1 * 6); // runs + warm-up
+  assert.equal(p.config.method, 'simulate');
+  assert.deepEqual(p.config.regions, ['local']);
+});
+
+test('normalizePlan: errors at the boundaries', () => {
+  const errs = (input) => normalizePlan({ ...ok, ...input }, S).errors;
+  assert.match(errs({ urls: [] })[0], /at least one page/);
+  assert.match(errs({ urls: Array.from({ length: 21 }, (_, i) => `https://a.test/${i}`) })[0], /20 URLs or fewer/);
+  assert.match(errs({ urls: ['ftp://a.test/'] })[0], /not a full http/);
+  assert.match(errs({ urls: ['javascript:alert(1)'] })[0], /not a full http/);
+  assert.match(errs({ devices: ['nope'] })[0], /device/);
+  assert.match(errs({ networks: [] })[0], /network/);
+  assert.match(errs({ runs: 0 })[0], /between 1 and 10/);
+  assert.match(errs({ runs: 11 })[0], /between 1 and 10/);
+  assert.deepEqual(errs({ runs: 10 }), []);
+  assert.deepEqual(errs({ urls: Array.from({ length: 20 }, (_, i) => `https://a.test/${i}`) }), []);
+});
+
+test('normalizePlan: unknown regions fall back to local; warnings for even and low runs', () => {
+  assert.deepEqual(normalizePlan({ ...ok, regions: ['mars'] }, S).config.regions, ['local']);
+  assert.deepEqual(normalizePlan({ ...ok, regions: ['eu', 'mars'] }, S).config.regions, ['eu']);
+  const w = normalizePlan({ ...ok, runs: 2 }, S).warnings.join(' ');
+  assert.match(w, /odd number/);
+  assert.match(w, /Fewer than 3/);
+  assert.equal(normalizePlan({ ...ok, regionLabel: 'us east<script>' }, S).config.regionLabel, 'useastscript');
+});
+
+test('normalizeCrawl: bounds and defaults', () => {
+  const e = [];
+  normalizeCrawl({ enabled: true, depth: 11, maxPages: 0 }, e);
+  assert.equal(e.length, 2);
+  const c = normalizeCrawl({ enabled: true, depth: 3, maxPages: 200, exclude: '/logout\n\n/admin' }, []);
+  assert.deepEqual([c.depth, c.maxPages, c.exclude], [3, 200, ['/logout', '/admin']]);
+  assert.equal(normalizeCrawl({}).scope, 'path');
+  const p = normalizePlan({ ...ok, crawl: { enabled: true, maxPages: 60 } }, S);
+  assert.equal(p.pages, 60);
+  assert.match(p.warnings.join(' '), /Up to 60 pages/);
+});
+
+test('normalizeSchedule and describeSchedule', () => {
+  assert.match(normalizeSchedule({ timezone: 'Mars/Base' }, S).errors[0], /not a valid timezone/);
+  assert.match(normalizeSchedule({ mode: 'times', times: ['24:00'] }, S).errors[0], /HH:MM/);
+  assert.match(normalizeSchedule({ mode: 'times', times: [] }, S).errors[0], /at least one time/);
+  const s = normalizeSchedule({ enabled: true, mode: 'times', times: ['17:00', '09:00', '09:00'], days: [5, 1, 1, 9] }, S).schedule;
+  assert.deepEqual(s.times, ['09:00', '17:00']);
+  assert.deepEqual(s.days, [1, 5]);
+  assert.equal(normalizeSchedule({ intervalMin: 7 }, S).schedule.intervalMin, 60);
+  assert.equal(describeSchedule(s), 'Daily at 09:00, 17:00 on Mon, Fri (UTC)');
+  assert.equal(describeSchedule({ enabled: false }), 'Manual only');
+  assert.equal(validTimezone('Asia/Kolkata'), true);
+});
+
+test('url helpers', () => {
+  assert.equal(validUrl('https://a.test/x'), true);
+  assert.equal(validUrl('file:///etc/passwd'), false);
+  assert.equal(isAllowedHost('https://sub.a.test/', ['*.a.test']), true);
+  assert.equal(isAllowedHost('https://a.test.evil/', ['a.test']), false);
+  assert.equal(isAllowedHost('https://evila.test/', ['*.a.test']), false);
+});

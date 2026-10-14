@@ -1,0 +1,498 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { all, get, parse, getSettings, DATA_DIR } from './db.js';
+import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES } from './presets.js';
+import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange } from './stats.js';
+
+const DONE = ['done', 'partial'];
+export const deviceLabel = (id) => DEVICES[id]?.label || (id?.startsWith('psi-') ? `PSI ${id.slice(4)}` : id);
+export const networkLabel = (id) => NETWORKS[id]?.label || id;
+const short = (u) => { try { const x = new URL(u); return x.host + (x.pathname === '/' ? '' : x.pathname); } catch { return u; } };
+const esc = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+
+const dateFormats = new Map();
+function fmtDate(iso, tz) {
+  if (!iso) return '–';
+  try {
+    if (!dateFormats.has(tz)) dateFormats.set(tz, new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+    const p = Object.fromEntries(dateFormats.get(tz).formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+  } catch { return iso; }
+}
+
+function table(headers, rows) {
+  if (!rows.length) return '_No data._\n';
+  const line = (cells) => `| ${cells.map(esc).join(' | ')} |`;
+  return [line(headers), line(headers.map(() => '---')), ...rows.map(line)].join('\n') + '\n';
+}
+
+function hydrate(rows) {
+  return rows.map((r) => ({ ...r, metrics: parse(r.metrics, {}) || {}, env: parse(r.env, {}) || {} }));
+}
+
+// ---------- data collection ----------
+export function collect(scope, id, q = {}) {
+  let batches = [], title, phase = null;
+  if (scope === 'batch') {
+    const b = get('SELECT * FROM batches WHERE id = ?', id);
+    if (!b) throw new Error('Batch not found');
+    batches = [b];
+    title = `${b.kind === 'load' ? 'Load test' : 'Performance'} report: batch #${b.id} (${b.name || 'unnamed'})`;
+  } else if (scope === 'phase') {
+    phase = get('SELECT * FROM phases WHERE id = ?', id);
+    if (!phase) throw new Error('Phase not found');
+    batches = all('SELECT b.* FROM batches b JOIN phase_batches pb ON pb.batch_id = b.id WHERE pb.phase_id = ? ORDER BY b.id', id);
+    title = `Phase report: ${phase.name}`;
+  } else {
+    const from = q.from ? `${q.from}T00:00:00.000Z` : '0000';
+    const to = q.to ? `${q.to}T23:59:59.999Z` : '9999';
+    batches = all("SELECT * FROM batches WHERE status NOT IN ('queued', 'running') AND created_at BETWEEN ? AND ? ORDER BY id", from, to);
+    title = 'Overall performance report';
+  }
+  const ids = batches.map((b) => b.id);
+  const ph = ids.map(() => '?').join(',') || 'NULL';
+  const measurements = ids.length ? hydrate(all(`SELECT * FROM measurements WHERE batch_id IN (${ph}) ORDER BY id`, ...ids)) : [];
+  const steps = ids.length ? all(`SELECT * FROM steps WHERE batch_id IN (${ph}) ORDER BY batch_id, seq`, ...ids) : [];
+  return { scope, id, q, title, phase, batches: batches.map((b) => ({ ...b, config: parse(b.config, {}), env: parse(b.env, {}) })), measurements, steps };
+}
+
+// ---------- multi-column comparison (batches or phases side by side) ----------
+const CMP_METRICS = ['score', 'lcp', 'tbt', 'cls', 'fcp', 'si', 'ttfb'];
+const MAX_COLUMNS = 12;
+
+function batchColumn(b, tz) {
+  const d = collect('batch', b.id);
+  return { label: `#${b.id} ${fmtDate(b.started_at || b.created_at, tz).slice(5)}`, kind: 'batch', id: b.id, data: d };
+}
+function phaseColumn(p) {
+  return { label: p.name, kind: 'phase', id: p.id, data: collect('phase', p.id) };
+}
+
+/** Columns for the comparison section of a batch, phase or overall report. */
+function comparisonColumns(data, tz) {
+  if (data.scope === 'batch') {
+    const b = data.batches[0];
+    const prev = b.plan_id
+      ? all(`SELECT * FROM batches WHERE plan_id = ? AND id < ? AND status IN ('done', 'partial') ORDER BY id DESC LIMIT 5`, b.plan_id, b.id)
+      : all(`SELECT * FROM batches WHERE profile_id = ? AND kind = ? AND id < ? AND status IN ('done', 'partial') ORDER BY id DESC LIMIT 5`, b.profile_id, b.kind, b.id);
+    if (!prev.length) return null;
+    return { title: `This batch and the ${prev.length} previous batch${prev.length === 1 ? '' : 'es'} of the same plan`, columns: [...prev.reverse().map((x) => batchColumn(x, tz)), { label: `#${b.id} (this)`, kind: 'batch', id: b.id, data }] };
+  }
+  if (data.scope === 'phase' || data.scope === 'overall') {
+    const phases = all('SELECT * FROM phases ORDER BY id').slice(-MAX_COLUMNS);
+    if (phases.length < 2) return null;
+    return { title: 'All phases side by side', columns: phases.map((p) => ({ ...phaseColumn(p), label: data.scope === 'phase' && p.id === data.id ? `${p.name} (this)` : p.name })) };
+  }
+  return null;
+}
+
+const uniqJoin = (xs) => [...new Set(xs.filter(Boolean))].sort().join(',');
+/** Successful, non-warm-up runs of a column grouped by test key (built once per column). */
+function okRunsByKey(col) {
+  if (!col._byKey) {
+    col._byKey = new Map();
+    for (const m of col.data.measurements) {
+      if (!m.ok || m.warmup) continue;
+      const k = groupKeyOf(m);
+      if (!col._byKey.has(k)) col._byKey.set(k, []);
+      col._byKey.get(k).push(m);
+    }
+  }
+  return col._byKey;
+}
+const configSig = (col, key) => {
+  const ms = okRunsByKey(col).get(key) || [];
+  const inBatches = new Set(ms.map((m) => m.batch_id));
+  return {
+    versions: uniqJoin(ms.map((m) => m.env?.lighthouseVersion)),
+    chrome: uniqJoin(ms.map((m) => m.env?.chromeVersion?.split('.')[0])),
+    emulation: uniqJoin(ms.map((m) => (m.env?.throttling || m.env?.screen ? JSON.stringify([m.env.throttling ?? null, m.env.screen ?? null]) : null))),
+    cfgs: uniqJoin(col.data.batches.filter((b) => inBatches.has(b.id)).map((b) => `${b.config?.plan?.runs}|${b.config?.plan?.method}`)),
+  };
+};
+const groupKeyOf = (m) => [m.tool, m.url, m.device, m.network, m.region].join('|');
+
+/**
+ * Samples behind one column's value for a test and metric. Batch columns use the raw runs.
+ * Phase columns use one median per batch: runs inside a batch share conditions, so the batch is
+ * the honest unit of repetition when comparing phases.
+ */
+function columnSamples(col, key, metricId) {
+  const ms = okRunsByKey(col).get(key) || [];
+  const val = (m) => m.metrics?.[metricId];
+  if (col.kind !== 'phase') return ms.map(val).filter(Number.isFinite);
+  const byBatch = new Map();
+  for (const m of ms) { if (!byBatch.has(m.batch_id)) byBatch.set(m.batch_id, []); byBatch.get(m.batch_id).push(val(m)); }
+  return [...byBatch.values()].map((xs) => median(xs)).filter(Number.isFinite);
+}
+const MIN_SAMPLES = { batch: 5, phase: 4 };
+
+export function compareColumns(columns, s) {
+  for (const c of columns) c.groups = labGroups(c.data.measurements, s);
+  const keys = [];
+  const seenKeys = new Set();
+  for (const c of columns) for (const g of c.groups) if (!seenKeys.has(g.key)) { seenKeys.add(g.key); keys.push(g.key); }
+  // "At a glance" only uses tests present in every column, so each column summarises the same pages.
+  const lhKeys = columns.map((c) => new Set(c.groups.filter((g) => g.tool === 'lighthouse').map((g) => g.key)));
+  const allLh = new Set(lhKeys.flatMap((ks) => [...ks]));
+  const common = new Set([...allLh].filter((k) => lhKeys.every((ks) => ks.has(k))));
+  const glance = columns.map((c, ci) => {
+    const lh = c.groups.filter((g) => common.has(g.key));
+    const med = (mid) => median(lh.map((g) => g.metrics[mid].median));
+    return { label: c.label, batches: c.data.batches.length, tests: lh.length, testsTotal: lhKeys[ci].size, runs: lh.reduce((a, g) => a + g.n, 0), score: med('score'), lcp: med('lcp'), tbt: med('tbt'), cls: med('cls'), verdict: verdict(lh).label };
+  });
+  const tests = [];
+  const groupMaps = columns.map((c) => new Map(c.groups.map((g) => [g.key, g])));
+  for (const key of keys) {
+    const cells = groupMaps.map((gm) => gm.get(key) || null);
+    const present = cells.map((g, i) => (g ? i : -1)).filter((i) => i >= 0);
+    if (present.length < 2) continue;
+    const first = present[0], last = present[present.length - 1];
+    const g0 = cells[last];
+    const rows = [];
+    for (const id of CMP_METRICS) {
+      const vals = cells.map((g) => g?.metrics[id]?.median ?? null);
+      if (vals[first] == null || vals[last] == null) continue;
+      const kind = columns[first].kind === 'phase' && columns[last].kind === 'phase' ? 'phase' : 'batch';
+      const r = assessChange(METRICS[id], columnSamples(columns[first], key, id), columnSamples(columns[last], key, id), MIN_SAMPLES[kind]);
+      if (!r) continue;
+      const known = vals.filter((x) => x != null);
+      const best = METRICS[id].higherBetter ? Math.max(...known) : Math.min(...known);
+      rows.push({ id, metric: METRICS[id].label, values: vals, ns: cells.map((g) => g?.metrics[id]?.n ?? 0), diff: r.diff, change: r.changePct, p: r.p, best,
+        assessment: r.assessment, confident: r.confident });
+    }
+    const warnings = [];
+    const sigs = present.map((i) => configSig(columns[i], key));
+    const differs = (f) => new Set(sigs.map((x) => x[f]).filter(Boolean)).size > 1;
+    if (differs('versions')) warnings.push('Lighthouse version differs between columns');
+    if (differs('chrome')) warnings.push('Chrome major version differs between columns');
+    if (differs('emulation')) warnings.push('Device emulation or network throttling values differ between columns');
+    if (differs('cfgs')) warnings.push('Runs per test or throttling method differs between columns');
+    tests.push({ key, label: testLabel(g0), rows, warnings, missing: columns.length - present.length });
+  }
+  return { columns: columns.map((c) => ({ label: c.label, kind: c.kind, id: c.id })), glance, commonTests: common.size, testsAnywhere: allLh.size, tests };
+}
+
+const fmtChange = (r) => {
+  const sign = r.diff > 0 ? '+' : r.diff < 0 ? '−' : '';
+  const abs = r.id === 'score' ? `${sign}${Math.round(Math.abs(r.diff))} pts` : `${sign}${fmt(r.id, Math.abs(r.diff))}`;
+  return r.change == null ? abs : `${abs} (${r.change > 0 ? '+' : ''}${r.change.toFixed(1)}%)`;
+};
+
+function compareMarkdown(cmp, h = '###') {
+  const out = [];
+  const labels = cmp.columns.map((c) => c.label);
+  out.push(`${h} At a glance\n`);
+  out.push(`Median across the ${cmp.commonTests} Lighthouse test${cmp.commonTests === 1 ? '' : 's'} present in every column, so each column summarises the same pages.${cmp.testsAnywhere > cmp.commonTests ? ` ${cmp.testsAnywhere - cmp.commonTests} test${cmp.testsAnywhere - cmp.commonTests === 1 ? ' is' : 's are'} excluded because ${cmp.testsAnywhere - cmp.commonTests === 1 ? 'it is' : 'they are'} not in every column; see "Test by test".` : ''}\n`);
+  out.push(table(['Column', 'Batches', 'Common tests', 'Runs', 'Score', 'LCP', 'TBT', 'CLS', 'Verdict'],
+    cmp.glance.map((g) => [g.label, String(g.batches), `${g.tests} of ${g.testsTotal}`, String(g.runs), fmt('score', g.score), fmt('lcp', g.lcp), fmt('tbt', g.tbt), fmt('cls', g.cls), g.tests ? g.verdict : '–'])));
+  if (!cmp.tests.length) { out.push('_No test appears in two or more columns, so there is nothing to compare test by test._\n'); return out; }
+  out.push(`${h} Test by test\n`);
+  out.push(`Medians per column; the best value in each row is in bold. The change compares the first and last column that have data. It is only called better or worse when it is bigger than the metric's minimum meaningful change (for example ${fmt('tbt', METRICS.tbt.mde)} for TBT, ${fmt('lcp', METRICS.lcp.mde)} for LCP, ${METRICS.cls.mde} for CLS) or 5%, whichever is larger, and the two sets of runs differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch. With fewer than 5 runs (or 4 batches per phase) a change is marked low confidence.\n`);
+  for (const t of cmp.tests) {
+    out.push(`${h}# ${t.label}\n`);
+    out.push(table(['Metric', ...labels, 'Change', 'Assessment'], t.rows.map((r) => [
+      r.metric, ...r.values.map((v) => (v == null ? '–' : v === r.best ? `**${fmt(r.id, v)}**` : fmt(r.id, v))),
+      fmtChange(r), r.assessment])));
+    const notes = [...t.warnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${labels.length} columns (shown as –).`] : [])];
+    if (notes.length) out.push(notes.map((n) => `- ${n}`).join('\n') + '\n');
+  }
+  return out;
+}
+
+/** A standalone comparison report for any chosen batches or phases. */
+export function buildCompareReport(q) {
+  const s = getSettings();
+  const tz = s.defaultTimezone;
+  let columns;
+  if (q.phases) {
+    const ids = String(q.phases).split(',').map(Number).filter(Boolean).slice(0, MAX_COLUMNS);
+    columns = ids.map((id) => get('SELECT * FROM phases WHERE id = ?', id)).filter(Boolean).map(phaseColumn);
+  } else {
+    const ids = String(q.batches || '').split(',').map(Number).filter(Boolean).slice(0, MAX_COLUMNS);
+    columns = ids.map((id) => get('SELECT * FROM batches WHERE id = ?', id)).filter(Boolean)
+      .sort((a, b) => (a.started_at || a.created_at).localeCompare(b.started_at || b.created_at)).map((b) => batchColumn(b, tz));
+  }
+  if (columns.length < 2) throw new Error('Choose at least two batches or two phases to compare.');
+  const cmp = compareColumns(columns, s);
+  const generatedAt = new Date().toISOString();
+  const reportId = `compare-${generatedAt.replace(/[-:T]/g, '').slice(0, 12)}`;
+  const md = [`# Comparison report: ${columns.length} ${q.phases ? 'phases' : 'batches'}\n`,
+    `- **Columns:** ${columns.map((c) => c.label).join(', ')}`, `- **Generated:** ${fmtDate(generatedAt, tz)} (${tz})`, `- **Report ID:** ${reportId}\n`];
+
+  md.push('## 1. Summary\n');
+  const moves = cmp.tests.flatMap((t) => t.rows.filter((r) => r.id === 'lcp' && r.assessment !== 'Within noise').map((r) => ({ t, r }))).sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
+  const lcpOf = (t) => t.rows.find((r) => r.id === 'lcp')?.assessment;
+  const better = cmp.tests.filter((t) => lcpOf(t) === 'Better').length;
+  const worse = cmp.tests.filter((t) => lcpOf(t) === 'Worse').length;
+  const unsure = cmp.tests.filter((t) => lcpOf(t)?.endsWith('(low confidence)')).length;
+  md.push([
+    `- ${cmp.tests.length} test${cmp.tests.length === 1 ? '' : 's'} can be compared across columns. From the first to the last column, LCP got better in ${better}, worse in ${worse}, and stayed within noise in ${cmp.tests.length - better - worse - unsure}${unsure ? `; ${unsure} moved but with too few runs to be sure` : ''}.`,
+    ...moves.slice(0, 3).map(({ t, r }) => `- ${t.label}: LCP ${fmt('lcp', r.values.find((v) => v != null))} to ${fmt('lcp', [...r.values].reverse().find((v) => v != null))} (${fmtChange(r)}, ${r.assessment.toLowerCase()}).`),
+    ...(cmp.tests.some((t) => t.warnings.length) ? ['- Some tests ran with different settings or versions in different columns; see the notes under those tests.'] : []),
+  ].join('\n') + '\n');
+
+  md.push('## 2. Data quality\n');
+  md.push(table(['Column', 'Batches', 'Successful runs', 'Failed attempts', 'Tests flagged unreliable'], columns.map((c) => {
+    const lh = c.groups.filter((g) => g.tool === 'lighthouse');
+    return [c.label, String(c.data.batches.length), String(lh.reduce((a, g) => a + g.n, 0)), String(lh.reduce((a, g) => a + g.failed, 0)), `${lh.filter((g) => !g.reliable).length} of ${lh.length}`];
+  })));
+
+  md.push('## 3. Comparison\n');
+  md.push(...compareMarkdown(cmp));
+
+  md.push('## 4. Configuration per column\n');
+  md.push(table(['Column', 'Runs per test', 'Throttling', 'Devices', 'Networks', 'Lighthouse'], columns.map((c) => {
+    const plans = c.data.batches.map((b) => b.config?.plan).filter(Boolean);
+    const uniq = (f) => [...new Set(plans.flatMap(f))].join(', ') || '–';
+    return [c.label, uniq((p) => [String(p.runs)]), uniq((p) => [p.method]), uniq((p) => p.devices.map(deviceLabel)), uniq((p) => p.networks.map(networkLabel)),
+      [...new Set(c.data.measurements.map((m) => m.env?.lighthouseVersion).filter(Boolean))].join(', ') || '–'];
+  })));
+  const json = { reportId, scope: 'compare', generatedAt, timezone: tz, comparison: cmp };
+  const measurements = columns.flatMap((c) => c.data.measurements);
+  return { markdown: md.join('\n'), json, reportId, measurements, verdict: worse > better ? { label: 'Got worse', tone: 'bad', reason: '' } : better > worse ? { label: 'Got better', tone: 'ok', reason: '' } : { label: 'Mostly unchanged', tone: 'muted', reason: '' } };
+}
+
+const testLabel = (g) => `${short(g.url)}, ${deviceLabel(g.device)}, ${networkLabel(g.network)}${g.region && g.region !== 'local' && g.region !== 'google' ? `, ${g.region}` : ''}`;
+
+function readArtifact(rel) {
+  if (!rel) return null;
+  const file = path.join(DATA_DIR, rel);
+  if (!file.startsWith(DATA_DIR) || !fs.existsSync(file)) return null;
+  try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString()); } catch { return null; }
+}
+
+// ---------- the report ----------
+export function buildReport(scope, id, q = {}) {
+  const s = getSettings();
+  const tz = s.defaultTimezone;
+  const data = collect(scope, id, q);
+  const groups = labGroups(data.measurements, s);
+  const labLh = groups.filter((g) => g.tool === 'lighthouse');
+  const labPsi = groups.filter((g) => g.tool === 'psi');
+  const field = fieldRecords(data.measurements);
+  const loads = data.measurements.filter((m) => m.tool === 'k6' && m.metrics?.latency);
+  let v = verdict(labLh.length ? labLh : labPsi);
+  if (!labLh.length && !labPsi.length && loads.length) {
+    const failed = loads.filter((l) => !l.metrics.thresholdsPassed).length;
+    v = failed ? { label: 'Thresholds failed', tone: 'bad', reason: `${failed} of ${loads.length} load test${loads.length === 1 ? '' : 's'} broke at least one limit (response time, errors or checks).` }
+      : { label: 'Thresholds passed', tone: 'ok', reason: 'Every load test stayed within its response-time, error and check limits.' };
+  }
+  const compSpec = comparisonColumns(data, tz);
+  const comp = compSpec ? compareColumns(compSpec.columns, s) : null;
+  const generatedAt = new Date().toISOString();
+  const reportId = `${scope}-${id ?? 'all'}-${generatedAt.replace(/[-:T]/g, '').slice(0, 12)}`;
+  const times = data.batches.map((b) => b.started_at || b.created_at).filter(Boolean).sort();
+  const md = [];
+
+  // Header
+  md.push(`# ${data.title}\n`);
+  md.push(`- **Period:** ${fmtDate(times[0], tz)} to ${fmtDate(times[times.length - 1], tz)} (${tz})`);
+  md.push(`- **Batches:** ${data.batches.length}${data.phase?.description ? `\n- **Phase notes:** ${data.phase.description}` : ''}`);
+  md.push(`- **Generated:** ${fmtDate(generatedAt, tz)}`);
+  md.push(`- **Report ID:** ${reportId}\n`);
+
+  // 1. Summary
+  md.push('## 1. Summary\n');
+  md.push(`**Verdict: ${v.label}.** ${v.reason}\n`);
+  const findings = [];
+  const worst = [...labLh].sort((a, b) => (b.metrics.lcp.median ?? 0) - (a.metrics.lcp.median ?? 0)).slice(0, 4);
+  for (const g of worst) {
+    const m = g.metrics;
+    findings.push(`${testLabel(g)}: LCP ${fmt('lcp', m.lcp.median)} (${ratingLabel[m.lcp.rating] || '–'}), TBT ${fmt('tbt', m.tbt.median)}, CLS ${fmt('cls', m.cls.median)}, score ${fmt('score', m.score.median)} (median of ${g.n} runs).`);
+  }
+  if (comp?.tests.length) {
+    const moves = comp.tests.map((t) => ({ t, r: t.rows.find((r) => r.id === 'lcp') })).filter((x) => x.r && x.r.assessment !== 'Within noise').sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
+    const span = `${comp.columns[0].label} to ${comp.columns[comp.columns.length - 1].label}`;
+    if (moves[0]) findings.push(`Biggest LCP change from ${span}: ${fmtChange(moves[0].r)} on ${moves[0].t.label} (${moves[0].r.assessment.toLowerCase()}).`);
+    else findings.push(`No LCP change beyond normal run-to-run noise from ${span}.`);
+  }
+  for (const f of field.slice(0, 2)) if (f.field.lcp) findings.push(`Real users (CrUX, ${f.formFactor.toLowerCase()}, 75th percentile): LCP ${fmt('lcp', f.field.lcp.p75, true)} (${ratingLabel[f.field.lcp.rating]})${f.field.inp ? `, INP ${fmt('inp', f.field.inp.p75, true)} (${ratingLabel[f.field.inp.rating]})` : ''}.`);
+  for (const l of loads.slice(-1)) findings.push(`Load test (${K6_TYPES[l.metrics.type]?.label || l.metrics.type}, peak ${l.metrics.peakVUs} users): p95 ${Math.round(l.metrics.latency.p95)} ms, error rate ${pct(l.metrics.errorRate, 2)}, thresholds ${l.metrics.thresholdsPassed ? 'passed' : 'failed'}.`);
+  const problemSteps = data.steps.filter((x) => ['failed', 'skipped', 'interrupted', 'cancelled'].includes(x.status));
+  if (problemSteps.length) findings.push(`${problemSteps.length} step${problemSteps.length === 1 ? '' : 's'} failed or were skipped (see section 5).`);
+  md.push(findings.length ? findings.map((f) => `- ${f}`).join('\n') + '\n' : '_No results in this scope yet._\n');
+
+  // 2. Data quality
+  md.push('## 2. Data quality\n');
+  const by = (st) => data.batches.filter((b) => st.includes(b.status)).length;
+  const configuredRuns = [...new Set(data.batches.map((b) => b.config?.plan?.runs).filter(Boolean))];
+  const lhAll = data.measurements.filter((m) => m.tool === 'lighthouse' && !m.warmup);
+  const chromes = [...new Set(lhAll.map((m) => m.env?.chromeVersion).filter(Boolean))];
+  const lhVersions = [...new Set(lhAll.map((m) => m.env?.lighthouseVersion).filter(Boolean))];
+  const bench = lhAll.map((m) => m.env?.benchmarkIndex).filter((x) => typeof x === 'number').sort((a, b) => a - b);
+  md.push(table(['Check', 'Result'], [
+    ['Batches', `${data.batches.length} total: ${by(['done'])} complete, ${by(['partial'])} partial, ${by(['failed', 'interrupted'])} failed or interrupted, ${by(['cancelled'])} stopped, ${by(['skipped'])} skipped`],
+    ['Runs per test (configured)', configuredRuns.length ? configuredRuns.join(', ') : '–'],
+    ['Successful Lighthouse runs', `${lhAll.filter((m) => m.ok).length} of ${lhAll.length} attempts (warm-up runs excluded)`],
+    ['Lighthouse version', lhVersions.join(', ') || '–'],
+    ['Chrome version', chromes.join(', ') || '–'],
+    ['Test machine speed (benchmarkIndex)', bench.length ? `${Math.round(bench[0])} to ${Math.round(bench[bench.length - 1])}` : '–'],
+    ['Tests with reliable data', `${labLh.filter((g) => g.reliable).length} of ${labLh.length}`],
+  ]));
+  const flagLines = groups.flatMap((g) => g.flags.map((f) => `- ${f.level === 'bad' ? '**Problem:**' : 'Note:'} ${testLabel(g)}: ${f.text}`));
+  md.push(flagLines.length ? `${flagLines.join('\n')}\n` : 'No data-quality warnings.\n');
+
+  // 3. Results
+  md.push('## 3. Results\n');
+  md.push('### 3a. Lab: Lighthouse on this machine\n');
+  if (!labLh.length) md.push('_No Lighthouse results._\n');
+  const metricRows = (g, ids) => ids.map((mid) => {
+    const m = g.metrics[mid];
+    return [METRICS[mid].label, fmt(mid, m.median), fmt(mid, m.min), fmt(mid, m.max), m.n > 1 ? fmt(mid, m.std) : '–', m.n > 1 ? `${m.cv.toFixed(1)}%` : '–', m.p95 != null ? fmt(mid, m.p95) : 'n<20', String(m.n ?? 0), ratingLabel[m.rating] || '–'];
+  });
+  const head = ['Metric', 'Median', 'Min', 'Max', 'Std dev', 'CV', 'P95', 'n', 'Rating'];
+  // Improvement opportunities come from raw files (one file read each), so they are listed for the
+  // slowest tests only; on big crawls that keeps the report fast and readable.
+  const MAX_ISSUE_TESTS = 25;
+  const issueKeys = new Set([...labLh].sort((a, b) => (b.metrics.lcp.median ?? 0) - (a.metrics.lcp.median ?? 0)).slice(0, MAX_ISSUE_TESTS).map((g) => g.key));
+  if (labLh.length > MAX_ISSUE_TESTS) md.push(`Improvement opportunities are listed for the ${MAX_ISSUE_TESTS} tests with the slowest LCP. The raw files of every run are kept for the others.
+`);
+  const latestRun = new Map(); // test key → its latest successful run
+  for (const m of data.measurements) if (m.tool === 'lighthouse' && m.ok && !m.warmup) latestRun.set(groupKeyOf(m), m);
+  for (const g of labLh) {
+    md.push(`#### ${testLabel(g)}\n`);
+    md.push(table(head, metricRows(g, [...CORE_METRICS, 'tti', 'bytes', 'requests'])));
+    const issues = issueKeys.has(g.key) ? readArtifact(latestRun.get(g.key)?.artifact)?.issues || [] : [];
+    if (issues.length) {
+      md.push('Top improvement opportunities (latest run):\n');
+      md.push(issues.slice(0, 5).map((i) => `- ${i.title}${i.display ? ` (${i.display})` : ''}`).join('\n') + '\n');
+    }
+  }
+  if (labPsi.length) {
+    md.push('### 3b. Lab: PageSpeed Insights (Google servers)\n');
+    md.push('PSI runs on Google hardware in a location Google chooses, so it will differ from local Lighthouse. Use it as a cross-check, not a replacement.\n');
+    for (const g of labPsi) {
+      md.push(`#### ${short(g.url)}, ${deviceLabel(g.device)}\n`);
+      md.push(table(head, metricRows(g, CORE_METRICS)));
+    }
+  }
+  md.push('### 3c. Field: real users (CrUX, 75th percentile, 28-day window)\n');
+  if (!field.length) md.push('_No real-user data in this scope (CrUX off, no API key, or not enough traffic)._\n');
+  for (const f of field) {
+    md.push(`#### ${short(f.url)}, ${f.formFactor.toLowerCase()} (${f.level}-level data${f.period ? `, ${f.period.from} to ${f.period.to}` : ''})\n`);
+    md.push(table(['Metric', 'p75', 'Good experiences', 'Rating'], Object.entries(f.field).map(([k, x]) => [FIELD_METRICS[k].label, fmt(k, x.p75, true), x.good != null ? pct(x.good) : '–', ratingLabel[x.rating] || '–'])));
+  }
+  md.push('### 3d. Load: k6\n');
+  if (!loads.length) md.push('_No load tests in this scope._\n');
+  for (const l of loads) {
+    const k = l.metrics;
+    md.push(`#### ${K6_TYPES[k.type]?.label || k.type} test, batch #${l.batch_id} (${fmtDate(l.created_at, tz)})\n`);
+    md.push(table(['Measure', 'Value'], [
+      ['Peak virtual users', String(k.peakVUs ?? k.vusMax ?? '–')],
+      ['Duration', `${Math.round(k.durationSec)} s (planned ${k.plannedSec} s)`],
+      ['Requests', `${k.requests} (${k.rps.toFixed(1)} per second)`],
+      ['Failed requests', pct(k.errorRate, 2)],
+      ['Checks passed', k.checks.rate != null ? `${pct(k.checks.rate, 2)} (${k.checks.fails} failed)` : '–'],
+      ['Data received / sent', `${k.dataReceivedMB.toFixed(1)} MB / ${k.dataSentMB.toFixed(1)} MB`],
+      ['Thresholds', k.thresholdsPassed ? 'All passed' : 'One or more failed'],
+    ]));
+    const L = k.latency;
+    md.push('Response time (ms):\n');
+    md.push(table(['Min', 'Median', 'Average', 'P90', 'P95', 'P99', 'Max'], [[L.min, L.med, L.avg, L.p90, L.p95, L.p99, L.max].map((x) => (x == null ? '–' : x.toFixed(1)))]));
+    md.push('Where the time goes (ms, average / P95):\n');
+    const ph = k.phases;
+    md.push(table(['Queueing', 'Connecting', 'TLS', 'Sending', 'Server wait (TTFB)', 'Receiving'], [[ph.blocked, ph.connecting, ph.tls, ph.sending, ph.waiting, ph.receiving].map((x) => `${(x.avg ?? 0).toFixed(1)} / ${(x.p95 ?? 0).toFixed(1)}`)]));
+    if (k.steps?.length) {
+      md.push('Per journey step:\n');
+      md.push(table(['Step', 'Requests', 'Median ms', 'P95 ms', 'P99 ms', 'Failed'], k.steps.map((x) => [x.name, String(x.count ?? 0), (x.med ?? 0).toFixed(1), (x.p95 ?? 0).toFixed(1), (x.p99 ?? 0).toFixed(1), pct(x.errorRate, 2)])));
+    }
+    md.push(table(['Threshold', 'Rule', 'Result'], k.thresholds.map((t) => [t.metric, t.expr, t.ok ? 'Passed' : 'Failed'])));
+  }
+
+  // 4. Comparison
+  md.push('## 4. Comparison\n');
+  if (!comp) md.push(scope === 'batch' ? '_No earlier batch of this plan to compare with._\n' : '_Create at least two phases to compare them side by side._\n');
+  else { md.push(`${compSpec.title}.\n`); md.push(...compareMarkdown(comp)); }
+
+  // 5. Failures and skips
+  md.push('## 5. Failures and skips\n');
+  const skippedBatches = data.batches.filter((b) => ['skipped', 'failed', 'interrupted', 'cancelled'].includes(b.status));
+  const stepRows = problemSteps.map((x) => [`#${x.batch_id}`, fmtDate(x.finished_at || x.started_at, tz), x.label, x.status, x.reason || '–']);
+  const batchRows = skippedBatches.map((b) => [`#${b.id}`, fmtDate(b.finished_at || b.created_at, tz), 'Whole batch', b.status, b.error || '–']);
+  md.push(table(['Batch', 'Time', 'Step', 'Status', 'Reason'], [...batchRows, ...stepRows].slice(0, 200)));
+  const failedRuns = data.measurements.filter((m) => !m.ok && m.tool === 'lighthouse');
+  if (failedRuns.length) {
+    md.push('Failed run attempts (kept for transparency, excluded from statistics):\n');
+    md.push(table(['Batch', 'Time', 'Test', 'Run', 'Error'], failedRuns.slice(0, 100).map((m) => [`#${m.batch_id}`, fmtDate(m.created_at, tz), testLabel(m), String(m.run_index + 1), m.error || '–'])));
+  }
+
+  // 6. Configuration
+  md.push('## 6. Configuration\n');
+  const seen = new Set();
+  for (const b of data.batches) {
+    const c = b.config?.plan;
+    if (!c && !b.config?.k6) continue;
+    const sig = JSON.stringify([c, b.config?.k6?.profile]);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    md.push(`#### Configuration used by batch #${b.id}${seen.size > 1 ? ' (differs from the one above)' : ''}\n`);
+    const rows = [];
+    if (c) {
+      rows.push(['Pages', c.urls.join(', ')], ['Devices', c.devices.map(deviceLabel).join(', ')], ['Networks', c.networks.map(networkLabel).join(', ')],
+        ['Runs per test', `${c.runs}${c.warmup ? ' plus 1 warm-up (excluded)' : ''}`], ['Throttling method', c.method === 'devtools' ? 'Applied (DevTools)' : 'Simulated (Lantern)'],
+        ['Regions', c.regions.join(', ')], ['PageSpeed Insights', c.psi.enabled ? c.psi.strategies.join(', ') : 'Off'], ['CrUX', c.crux.enabled ? 'On' : 'Off']);
+    }
+    if (b.config?.k6) {
+      const p = b.config.k6.profile;
+      rows.push(['Load test', `${b.config.k6.name}: ${K6_TYPES[p.type]?.label || p.type}, ${p.vus} users, ${p.durationMin} min, thresholds p95 < ${p.p95Ms} ms, errors < ${p.errorPct}%`]);
+    }
+    const e = b.env || {};
+    if (c?.crawl?.enabled) rows.push(['Page discovery', `${c.crawl.depth} link levels, up to ${c.crawl.maxPages} pages, ${c.crawl.scope === 'site' ? 'whole site' : 'inside the start folder'}${e.crawl ? `; found ${e.crawl.found}${e.crawl.truncated ? ' (page limit reached)' : ''}, deepest level reached ${e.crawl.maxDepthReached}` : ''}`]);
+    if (e.crawl?.urls?.length) rows.push(['Pages tested', e.crawl.urls.map(short).join(', ')]);
+    rows.push(['Environment', [e.os, e.cpu && `${e.cpu} x${e.cpuCount}`, e.memoryGB && `${e.memoryGB} GB RAM`, e.node && `Node ${e.node}`, e.lighthouse && `Lighthouse ${e.lighthouse}`, e.k6].filter(Boolean).join('; ') || '–']);
+    md.push(table(['Setting', 'Value'], rows));
+  }
+  if (!seen.size) md.push('_No configuration recorded._\n');
+
+  // 7. Appendix
+  md.push('## 7. Appendix: every run\n');
+  const runRows = data.measurements.filter((m) => m.tool === 'lighthouse' || m.tool === 'psi').slice(0, 400).map((m) => [
+    `#${m.batch_id}`, fmtDate(m.created_at, tz), testLabel(m), m.warmup ? 'warm-up' : String(m.run_index + 1 - (data.batches.find((b) => b.id === m.batch_id)?.config?.plan?.warmup ? 1 : 0)),
+    m.ok ? 'OK' : 'Failed', fmt('score', m.metrics?.score), fmt('lcp', m.metrics?.lcp), fmt('tbt', m.metrics?.tbt), fmt('cls', m.metrics?.cls), m.env?.benchmarkIndex ? String(Math.round(m.env.benchmarkIndex)) : '–', m.artifact || '–']);
+  md.push(table(['Batch', 'Time', 'Test', 'Run', 'Result', 'Score', 'LCP', 'TBT', 'CLS', 'Bench', 'Raw file'], runRows));
+  if (data.measurements.length > 400) md.push(`_Showing the first 400 runs. The JSON and CSV exports contain all ${data.measurements.length}._\n`);
+
+  const json = {
+    reportId, scope, id, generatedAt, timezone: tz, title: data.title, verdict: v,
+    groups, field, loads: loads.map((l) => ({ batchId: l.batch_id, at: l.created_at, ...l.metrics })),
+    comparison: comp,
+    batches: data.batches.map(({ id: bid, name, kind, trigger, status, config, env, error, created_at, started_at, finished_at }) => ({ id: bid, name, kind, trigger, status, config, env, error, created_at, started_at, finished_at })),
+    measurements: data.measurements,
+  };
+  return { markdown: md.join('\n'), json, verdict: v, reportId };
+}
+
+const CSV_COLS = ['id', 'batch_id', 'created_at', 'tool', 'url', 'device', 'network', 'region', 'run_index', 'warmup', 'ok', 'score', 'fcp_ms', 'lcp_ms', 'tbt_ms', 'cls', 'si_ms', 'tti_ms', 'ttfb_ms', 'kb', 'requests', 'benchmark_index', 'lighthouse_version', 'k6_rps', 'k6_p95_ms', 'k6_error_rate', 'error'];
+export function buildCsv(scope, id, q = {}) {
+  return csvFromMeasurements(collect(scope, id, q).measurements);
+}
+export function csvFromMeasurements(measurements) {
+  const data = { measurements };
+  const cell = (x) => {
+    let v = x == null ? '' : String(x);
+    // Spreadsheets run cells starting with = + - @ (or tab/CR) as formulas; crawled URLs and error text are untrusted.
+    if (typeof x === 'string' && /^[=+\-@\t\r]/.test(v)) v = `'${v}`;
+    return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
+  const lines = [CSV_COLS.join(',')];
+  for (const m of data.measurements) {
+    const k = m.metrics || {};
+    lines.push([m.id, m.batch_id, m.created_at, m.tool, m.url, m.device, m.network, m.region, m.run_index, m.warmup, m.ok, k.score, k.fcp, k.lcp, k.tbt, k.cls, k.si, k.tti, k.ttfb, k.bytes, k.requests,
+      m.env?.benchmarkIndex, m.env?.lighthouseVersion, m.tool === 'k6' ? k.rps : '', m.tool === 'k6' ? k.latency?.p95 : '', m.tool === 'k6' ? k.errorRate : '', m.error].map(cell).join(','));
+  }
+  return lines.join('\n') + '\n';
+}
+
+/** A portable bundle of one batch, used by remote agents (GitHub Actions, a free VM) to send results home. */
+export function exportBundle(batchId) {
+  const data = collect('batch', batchId);
+  const b = data.batches[0];
+  return {
+    format: 'perfwatch-bundle', version: 1, bundleId: `${b.env?.host || 'agent'}-${b.id}-${b.created_at}`,
+    batch: { name: b.name, kind: b.kind, trigger: b.trigger, status: b.status, config: b.config, env: b.env, error: b.error, created_at: b.created_at, started_at: b.started_at, finished_at: b.finished_at },
+    steps: data.steps.map(({ id, seq, tool, label, url, device, network, region, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at }) => ({ id, seq, tool, label, url, device, network, region, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at })),
+    measurements: data.measurements.map(({ step_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, error, created_at }) => ({ step_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, error, created_at })),
+  };
+}

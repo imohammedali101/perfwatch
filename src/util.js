@@ -1,0 +1,86 @@
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function fetchWithTimeout(url, opts = {}, ms = 15000) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(new Error(`Timed out after ${Math.round(ms / 1000)}s`)), ms);
+  try {
+    return await fetch(url, { ...opts, signal: ac.signal });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// Runs a command with a hard timeout. Never throws; returns the outcome.
+export function runCommand(cmd, args = [], { timeoutMs = 60000, shell = false, env, onLine } = {}) {
+  return new Promise((resolve) => {
+    let stdout = '', stderr = '', timedOut = false, settled = false;
+    let child;
+    try {
+      child = spawn(cmd, args, { shell, env: env || process.env, windowsHide: true });
+    } catch (e) {
+      resolve({ code: -1, stdout, stderr: String(e.message), timedOut });
+      return;
+    }
+    const feed = (buf, which) => {
+      const text = buf.toString();
+      if (which === 'out') stdout += text; else stderr += text;
+      if (stdout.length > 200000) stdout = stdout.slice(-100000);
+      if (stderr.length > 200000) stderr = stderr.slice(-100000);
+      if (onLine) for (const l of text.split(/\r?\n|\r/)) if (l.trim()) onLine(l.trim());
+    };
+    child.stdout?.on('data', (b) => feed(b, 'out'));
+    child.stderr?.on('data', (b) => feed(b, 'err'));
+    const timer = setTimeout(() => { timedOut = true; killTree(child.pid); }, timeoutMs);
+    const done = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr, timedOut });
+    };
+    child.on('error', (e) => { stderr += e.message; done(-1); });
+    child.on('close', (code) => done(code ?? -1));
+  });
+}
+
+export function killTree(pid, signal = 'SIGKILL') {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    else process.kill(pid, signal);
+  } catch { /* already gone */ }
+}
+
+export function isAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+// "example.com" matches only example.com; "*.example.com" matches example.com and its subdomains.
+export function isAllowedHost(rawUrl, allowed = []) {
+  let host;
+  try { host = new URL(rawUrl).hostname.toLowerCase(); } catch { return false; }
+  return allowed.some((entry) => {
+    const e = String(entry).trim().toLowerCase();
+    if (!e) return false;
+    if (e.startsWith('*.')) { const base = e.slice(2); return host === base || host.endsWith('.' + base); }
+    return host === e;
+  });
+}
+
+export function validUrl(u) {
+  try { const x = new URL(u); return x.protocol === 'http:' || x.protocol === 'https:'; } catch { return false; }
+}
+
+// Deleting can fail on Windows while Chrome still holds files. These never throw.
+export async function safeRm(p, attempts = 8) {
+  for (let i = 0; i < attempts; i++) {
+    try { await fs.promises.rm(p, { recursive: true, force: true }); return true; } catch { await sleep(1000 * (i + 1)); }
+  }
+  return false; // left for the 6-hourly tmp cleanup
+}
+export function safeRmSync(p) {
+  try { fs.rmSync(p, { recursive: true, force: true }); return true; } catch { return false; }
+}

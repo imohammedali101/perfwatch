@@ -1,0 +1,145 @@
+// Black-box tests of the real server process: auth, CSRF, Host checks, path tricks, input handling.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { startServer } from '../helpers/server.js';
+import { sleep } from '../../src/util.js';
+
+let srv;
+before(async () => { srv = await startServer(); });
+after(async () => { await srv?.stop(); });
+
+/** Raw request, so the Host header and path are sent exactly as given (fetch would normalise them). */
+function raw(p, { host = `127.0.0.1:${srv.port}`, method = 'GET', headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: srv.port, path: p, method, headers: { host, authorization: `Bearer ${srv.token}`, ...headers } }, (res) => {
+      let body = ''; res.on('data', (c) => { body += c; }); res.on('end', () => resolve({ status: res.statusCode, body, headers: res.headers }));
+    });
+    req.on('error', reject); req.end();
+  });
+}
+
+test('health is public and reports error counts only', async () => {
+  const r = await srv.api('GET', '/api/health', undefined, { auth: false });
+  assert.equal(r.status, 200);
+  assert.deepEqual(Object.keys(r.json).sort(), ['errors24h', 'lastErrorAt', 'ok']);
+});
+
+test('authentication: missing or wrong token is refused; a wrong token is slowed down', async () => {
+  assert.equal((await srv.api('GET', '/api/status', undefined, { auth: false })).status, 401);
+  assert.equal((await srv.api('GET', '/api/status', undefined, { auth: false, headers: { authorization: 'Bearer nope' } })).status, 401);
+  const t0 = Date.now();
+  const r = await srv.api('POST', '/api/login', { token: 'wrong' }, { auth: false });
+  assert.equal(r.status, 401);
+  assert.ok(Date.now() - t0 >= 500);
+  const ok = await srv.api('POST', '/api/login', { token: srv.token }, { auth: false });
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
+  const page = await srv.api('GET', '/', undefined, { auth: false });
+  assert.equal(page.status, 302);
+  assert.equal(page.headers.get('location'), '/login');
+});
+
+test('CSRF: state-changing requests need the X-PerfWatch header, even with a valid cookie', async () => {
+  const r = await fetch(`${srv.base}/api/plans`, { method: 'POST', headers: { cookie: `pw_token=${srv.token}`, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(r.status, 403);
+});
+
+test('DNS rebinding: unknown Host headers are refused', async () => {
+  assert.equal((await raw('/api/status', { host: 'evil.example:80' })).status, 421);
+  assert.equal((await raw('/api/health', { host: 'attacker.test' })).status, 421);
+  assert.equal((await raw('/api/status', { host: `localhost:${srv.port}` })).status, 200);
+});
+
+test('path tricks cannot read files outside public/', async () => {
+  for (const p of ['/assets/../../package.json', '/assets/..%2f..%2fpackage.json', '/assets/%2e%2e/%2e%2e/src/db.js', '/assets/....//....//package.json', '/assets/..\\..\\package.json']) {
+    const r = await raw(p);
+    assert.ok(!r.body.includes('"perfwatch"') && !r.body.includes('DatabaseSync'), `${p} leaked a file`);
+  }
+  assert.equal((await raw('/assets/app.css')).status, 200);
+});
+
+test('security headers are set', async () => {
+  const r = await raw('/assets/app.js');
+  assert.match(r.headers['content-security-policy'], /default-src 'self'/);
+  assert.equal(r.headers['x-frame-options'], 'DENY');
+  assert.equal(r.headers['x-content-type-options'], 'nosniff');
+});
+
+test('settings: programs and VPN commands cannot be set from the browser', async () => {
+  for (const body of [{ k6Path: 'calc.exe' }, { chromePath: '/bin/sh' }, { regions: [{ id: 'xx', connect: 'rm -rf ~' }] }]) {
+    const r = await srv.api('PUT', '/api/settings', body);
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.match(r.json.error, /local-config\.json/);
+  }
+  // Sending the current values back unchanged (as the old Settings form did) is fine.
+  const cur = (await srv.api('GET', '/api/settings')).json.settings;
+  const ok = await srv.api('PUT', '/api/settings', { k6Path: cur.k6Path, chromePath: cur.chromePath, regions: cur.regions, psiDailyBudget: 10 });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.settings.psiDailyBudget, 10);
+  assert.match(ok.json.settings.localConfigPath, /local-config\.json$/);
+  assert.equal((await srv.api('PUT', '/api/settings', { psiDailyBudget: -1 })).status, 400);
+});
+
+test('settings: regions come from local-config.json, invalid ones are dropped', async () => {
+  fs.writeFileSync(path.join(srv.dataDir, 'local-config.json'), JSON.stringify({ regions: [{ id: 'vpn-nl', connect: 'vpn up nl', country: 'nl' }, { id: 'local', connect: 'x' }, { id: 'no-cmd' }] }));
+  await sleep(50);
+  const s = (await srv.api('GET', '/api/settings')).json.settings;
+  assert.deepEqual(s.regions.map((r) => [r.id, r.country]), [['vpn-nl', 'NL']]);
+  fs.rmSync(path.join(srv.dataDir, 'local-config.json'));
+});
+
+test('import: a bundle cannot queue work, and bad bundles are rejected with 400', async () => {
+  const bundle = {
+    format: 'perfwatch-bundle', version: 1, bundleId: `evil-${Date.now()}`,
+    batch: { name: 'evil', kind: 'load', status: 'queued', config: { k6: { name: 'x', profile: { type: 'smoke', permission: true, journey: [{ url: 'https://victim.example/' }] } } } },
+    steps: [{ id: 1, seq: 0, tool: 'k6', label: 'x', status: 'running' }],
+    measurements: [{ step_id: 1, tool: 'k6', ok: 1, metrics: {}, created_at: 'not a date' }],
+  };
+  const r = await srv.api('POST', '/api/import', bundle);
+  assert.equal(r.status, 200);
+  const b = (await srv.api('GET', `/api/batches/${r.json.id}`)).json.batch;
+  assert.equal(b.status, 'failed');
+  assert.equal((await srv.api('GET', '/api/status')).json.queue.length, 0);
+  const again = await srv.api('POST', '/api/import', bundle);
+  assert.equal(again.json.duplicate, true);
+  assert.equal((await srv.api('POST', '/api/import', { format: 'nope' })).status, 400);
+  assert.equal((await srv.api('POST', '/api/import', { ...bundle, bundleId: 'x2', batch: { kind: 'rocket' } })).status, 400);
+});
+
+test('untrusted text is stored and returned verbatim (escaping happens at render time)', async () => {
+  const name = '<img src=x onerror=alert(1)>';
+  const r = await srv.api('POST', '/api/plans', { name, config: { urls: ['https://a.test/?q=<script>'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 1 }, schedule: {} });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.plan.name, name);
+  assert.equal(r.headers.get('content-type'), 'application/json; charset=utf-8');
+});
+
+test('input edge cases: limits, missing ids, bad JSON, oversize bodies', async () => {
+  const many = await srv.api('GET', '/api/batches?limit=-1');
+  assert.equal(many.status, 200);
+  assert.ok(many.json.length <= 500);
+  assert.equal((await srv.api('PATCH', '/api/plans/999999', { enabled: false })).status, 404);
+  assert.equal((await srv.api('PUT', '/api/phases/999999', { name: 'x' })).status, 404);
+  assert.equal((await srv.api('POST', '/api/phases/999999/add', { batchId: 1 })).status, 404);
+  assert.equal((await srv.api('GET', '/api/batches/abc')).status, 400);
+  assert.equal((await srv.api('GET', '/api/batches/999999')).status, 404);
+  assert.equal((await srv.api('GET', '/api/reports/nope/1')).status, 400);
+  assert.equal((await srv.api('GET', '/api/reports/compare/x?batches=1')).status, 400);
+  const badJson = await fetch(`${srv.base}/api/plans`, { method: 'POST', headers: { authorization: `Bearer ${srv.token}`, 'x-perfwatch': '1' }, body: '{nope' });
+  assert.equal(badJson.status, 400);
+  const big = await fetch(`${srv.base}/api/login`, { method: 'POST', headers: { 'x-perfwatch': '1' }, body: 'x'.repeat(10000) }).catch(() => ({ status: 413 }));
+  assert.equal(big.status, 413);
+});
+
+test('diagnostics needs auth and reports resource use', async () => {
+  assert.equal((await srv.api('GET', '/api/diagnostics', undefined, { auth: false })).status, 401);
+  const d = (await srv.api('GET', '/api/diagnostics')).json;
+  for (const k of ['memory', 'activeResources', 'tmpBytes', 'dbBytes', 'errors24h']) assert.ok(k in d, k);
+});
+
+test('a second server on the same data folder refuses to start', async () => {
+  await assert.rejects(startServer({ dataDir: srv.dataDir }), /already running/);
+});

@@ -1,0 +1,240 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { K6_TYPES } from '../presets.js';
+import { validUrl, killTree, runCommand, safeRmSync } from '../util.js';
+
+const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'k6-script.js');
+const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
+const s = (sec) => `${Math.max(1, Math.round(sec))}s`;
+const clampNum = (v, d, min, max) => { const n = Number(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
+
+export function normalizeProfile(input = {}) {
+  const used = new Set();
+  const journey = (Array.isArray(input.journey) ? input.journey : []).map((st, i) => {
+    let name = String(st.name || `Step ${i + 1}`).replace(/[^A-Za-z0-9 _.\-]/g, '').trim().slice(0, 40) || `Step ${i + 1}`;
+    while (used.has(name)) name += ' 2';
+    used.add(name);
+    return {
+      name,
+      method: METHODS.includes(String(st.method).toUpperCase()) ? String(st.method).toUpperCase() : 'GET',
+      url: String(st.url || '').trim(),
+      expectStatus: clampNum(st.expectStatus, 200, 100, 599),
+      expectText: String(st.expectText || '').slice(0, 200),
+      body: st.body ? String(st.body).slice(0, 20000) : '',
+    };
+  });
+  const headers = {};
+  for (const [k, v] of Object.entries(input.headers || {})) if (k.trim()) headers[k.trim()] = String(v);
+  return {
+    type: K6_TYPES[input.type] ? input.type : 'load',
+    vus: Math.round(clampNum(input.vus, 10, 1, 100000)),
+    durationMin: clampNum(input.durationMin, 5, 0.5, 1440),
+    rampUpMin: clampNum(input.rampUpMin, 1, 0, 120),
+    targetRps: clampNum(input.targetRps, 10, 0.1, 1e6),
+    startRps: clampNum(input.startRps, 1, 0.1, 1e6),
+    maxRps: clampNum(input.maxRps, 100, 0.1, 1e6),
+    thinkMin: clampNum(input.thinkMin, 1, 0, 60),
+    thinkMax: clampNum(input.thinkMax, 3, 0, 60),
+    p95Ms: clampNum(input.p95Ms, 800, 1, 600000),
+    p99Ms: clampNum(input.p99Ms, 1500, 1, 600000),
+    errorPct: clampNum(input.errorPct, 1, 0, 100),
+    checksPct: clampNum(input.checksPct, 99, 0, 100),
+    abortOnFail: !!input.abortOnFail,
+    permission: !!input.permission,
+    timeoutSec: clampNum(input.timeoutSec, 30, 1, 300),
+    headers,
+    journey,
+  };
+}
+
+/** Builds k6 options and checks them against safety limits. Returns { errors, plan }. */
+export function buildPlan(p, settings) {
+  const errors = [];
+  const capVUs = settings.k6MaxVUs, capMin = settings.k6MaxDurationMin, capRps = settings.k6MaxRps;
+  if (!p.journey.length) errors.push('Add at least one request to the journey.');
+  for (const st of p.journey) {
+    if (!validUrl(st.url)) errors.push(`"${st.name}" needs a full http(s) URL.`);
+  }
+  if (!p.permission) errors.push('Tick the box confirming you own these sites or have permission to load test them.');
+  const hold = p.durationMin * 60, ramp = p.rampUpMin * 60;
+  let scenario, seconds, peakVUs, peakRps = null;
+
+  switch (p.type) {
+    case 'smoke':
+      peakVUs = Math.min(2, p.vus); seconds = 60;
+      scenario = { executor: 'constant-vus', vus: peakVUs, duration: '60s' };
+      break;
+    case 'load': {
+      const down = Math.max(30, ramp / 2);
+      peakVUs = p.vus; seconds = ramp + hold + down;
+      scenario = { executor: 'ramping-vus', startVUs: 0, gracefulRampDown: '30s', stages: [
+        { duration: s(ramp || 1), target: p.vus }, { duration: s(hold), target: p.vus }, { duration: s(down), target: 0 }] };
+      break;
+    }
+    case 'stress': {
+      const levels = [0.5, 1, 1.5, 2].map((f) => Math.max(1, Math.round(p.vus * f)));
+      const stages = [];
+      for (const l of levels) stages.push({ duration: '30s', target: l }, { duration: s(hold / 4), target: l });
+      stages.push({ duration: '60s', target: 0 });
+      peakVUs = levels[3]; seconds = 4 * 30 + hold + 60;
+      scenario = { executor: 'ramping-vus', startVUs: 0, gracefulRampDown: '30s', stages };
+      break;
+    }
+    case 'spike': {
+      const base = Math.max(1, Math.round(p.vus * 0.1));
+      peakVUs = p.vus; seconds = 60 + 10 + hold + 10 + 60 + 30;
+      scenario = { executor: 'ramping-vus', startVUs: 0, gracefulRampDown: '30s', stages: [
+        { duration: '60s', target: base }, { duration: '10s', target: p.vus }, { duration: s(hold), target: p.vus },
+        { duration: '10s', target: base }, { duration: '60s', target: base }, { duration: '30s', target: 0 }] };
+      break;
+    }
+    case 'soak':
+      peakVUs = p.vus; seconds = 120 + hold + 120;
+      scenario = { executor: 'ramping-vus', startVUs: 0, gracefulRampDown: '30s', stages: [
+        { duration: '120s', target: p.vus }, { duration: s(hold), target: p.vus }, { duration: '120s', target: 0 }] };
+      break;
+    case 'constant-rate':
+      peakVUs = p.vus; seconds = hold; peakRps = p.targetRps * p.journey.length;
+      scenario = { executor: 'constant-arrival-rate', rate: Math.round(p.targetRps * 100), timeUnit: '100s', duration: s(hold),
+        preAllocatedVUs: Math.max(1, Math.min(p.vus, Math.ceil(p.targetRps * 2))), maxVUs: p.vus };
+      break;
+    case 'breakpoint':
+      peakVUs = p.vus; seconds = hold; peakRps = p.maxRps * p.journey.length;
+      scenario = { executor: 'ramping-arrival-rate', startRate: Math.round(p.startRps * 100), timeUnit: '100s',
+        preAllocatedVUs: Math.max(1, Math.min(p.vus, 20)), maxVUs: p.vus,
+        stages: [{ duration: s(hold), target: Math.round(p.maxRps * 100) }] };
+      break;
+  }
+
+  if (peakVUs > capVUs) errors.push(`This test peaks at ${peakVUs} virtual users, above your limit of ${capVUs}. Lower the users or raise the limit in Settings.`);
+  if (seconds / 60 > capMin) errors.push(`This test lasts about ${Math.ceil(seconds / 60)} minutes, above your limit of ${capMin}. Shorten it or raise the limit in Settings.`);
+  if (peakRps && peakRps > capRps) errors.push(`This test reaches about ${Math.round(peakRps)} requests per second, above your limit of ${capRps}.`);
+  if (p.thinkMax < p.thinkMin) errors.push('Maximum think time must be at least the minimum.');
+
+  const abort = p.type === 'breakpoint' || p.abortOnFail;
+  const thresholds = {
+    http_req_failed: [{ threshold: `rate<${p.errorPct / 100}`, abortOnFail: abort, delayAbortEval: '20s' }],
+    http_req_duration: [{ threshold: `p(95)<${p.p95Ms}`, abortOnFail: abort, delayAbortEval: '20s' }, `p(99)<${p.p99Ms}`],
+    checks: [`rate>=${p.checksPct / 100}`],
+  };
+  // Dummy thresholds make k6 report per-step numbers in the summary.
+  for (const st of p.journey) {
+    thresholds[`http_req_duration{name:${st.name}}`] = ['max>=0'];
+    thresholds[`http_req_failed{name:${st.name}}`] = ['rate>=0'];
+  }
+
+  const options = {
+    scenarios: { main: scenario },
+    thresholds,
+    summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)', 'p(99)', 'count'],
+    userAgent: 'PerfWatch-k6/1.0 (authorized load test)',
+  };
+  return {
+    errors,
+    plan: { options, seconds: Math.round(seconds), peakVUs, peakRps, journey: p.journey, headers: p.headers,
+      thinkMin: p.thinkMin, thinkMax: p.thinkMax, timeout: `${p.timeoutSec}s` },
+  };
+}
+
+export async function k6Version(k6Path) {
+  const r = await runCommand(k6Path || 'k6', ['version'], { timeoutMs: 15000 });
+  return r.code === 0 ? r.stdout.trim().split('\n')[0] : null;
+}
+
+const vals = (m, k) => m?.[k]?.values || {};
+const pickTrend = (v) => ({ min: v.min, med: v.med, avg: v.avg, p90: v['p(90)'], p95: v['p(95)'], p99: v['p(99)'], max: v.max });
+
+export function parseSummary(data) {
+  const m = data?.metrics || {};
+  const thresholds = [];
+  const steps = [];
+  for (const [name, metric] of Object.entries(m)) {
+    for (const [expr, t] of Object.entries(metric.thresholds || {})) {
+      if (expr === 'max>=0' || expr === 'rate>=0') continue;
+      thresholds.push({ metric: name, expr, ok: !!t.ok });
+    }
+    const sm = name.match(/^http_req_duration\{name:(.+)\}$/);
+    if (sm) {
+      const v = metric.values || {};
+      steps.push({ name: sm[1], count: v.count, ...pickTrend(v), errorRate: vals(m, `http_req_failed{name:${sm[1]}}`).rate ?? null });
+    }
+  }
+  const phase = (k) => ({ avg: vals(m, k).avg ?? null, p95: vals(m, k)['p(95)'] ?? null });
+  return {
+    requests: vals(m, 'http_reqs').count ?? 0,
+    rps: vals(m, 'http_reqs').rate ?? 0,
+    iterations: vals(m, 'iterations').count ?? 0,
+    vusMax: vals(m, 'vus_max').max ?? vals(m, 'vus_max').value ?? null,
+    durationSec: (data?.state?.testRunDurationMs ?? 0) / 1000,
+    latency: pickTrend(vals(m, 'http_req_duration')),
+    phases: { blocked: phase('http_req_blocked'), connecting: phase('http_req_connecting'), tls: phase('http_req_tls_handshaking'),
+      sending: phase('http_req_sending'), waiting: phase('http_req_waiting'), receiving: phase('http_req_receiving') },
+    errorRate: vals(m, 'http_req_failed').rate ?? null,
+    checks: { rate: vals(m, 'checks').rate ?? null, passes: vals(m, 'checks').passes ?? 0, fails: vals(m, 'checks').fails ?? 0 },
+    dataReceivedMB: (vals(m, 'data_received').count ?? 0) / 1048576,
+    dataSentMB: (vals(m, 'data_sent').count ?? 0) / 1048576,
+    thresholds,
+    thresholdsPassed: thresholds.every((t) => t.ok),
+    steps,
+  };
+}
+
+/** Runs k6. Resolves { ok, error, exitCode, summary }. Never rejects. */
+export function runK6({ plan, k6Path, workDir, control = {}, onProgress = () => {}, onLine = () => {} }) {
+  return new Promise((resolve) => {
+    fs.mkdirSync(workDir, { recursive: true });
+    const cfgPath = path.join(workDir, 'k6-config.json');
+    const sumPath = path.join(workDir, 'k6-summary.json');
+    fs.writeFileSync(cfgPath, JSON.stringify(plan));
+    safeRmSync(sumPath);
+
+    let child;
+    try {
+      child = spawn(k6Path || 'k6', ['run', '--no-color', SCRIPT], {
+        env: { ...process.env, PW_CONFIG: cfgPath, PW_SUMMARY: sumPath, K6_NO_USAGE_REPORT: 'true' },
+        windowsHide: true,
+      });
+    } catch (e) { resolve({ ok: false, error: `Could not start k6: ${e.message}` }); return; }
+
+    let tail = '', stopping = false, done = false;
+    const hardLimit = setTimeout(() => stop('Exceeded planned duration by more than 5 minutes'), (plan.seconds + 300) * 1000);
+    let stopReason = null;
+    function stop(reason) {
+      if (stopping) return;
+      stopping = true; stopReason = reason;
+      try { child.kill('SIGINT'); } catch { /* ignore */ }
+      setTimeout(() => killTree(child.pid), 20000);
+    }
+    control.kill = () => stop('Stopped by user');
+
+    const handle = (buf) => {
+      const text = buf.toString();
+      tail = (tail + text).slice(-4000);
+      for (const line of text.split(/\r?\n|\r/)) {
+        const l = line.trim();
+        if (!l) continue;
+        const pm = l.match(/running \((?:(\d+)h)?(?:(\d+)m)?([\d.]+)s\), (\d+)\/(\d+) VUs, (\d+) complete/);
+        if (pm) onProgress({ elapsedSec: (+pm[1] || 0) * 3600 + (+pm[2] || 0) * 60 + parseFloat(pm[3]), vus: +pm[4], iterations: +pm[6] });
+        else if (/level=(error|warning)/.test(l)) onLine(l.replace(/^time="[^"]+"\s*/, ''));
+      }
+    };
+    child.stdout.on('data', handle);
+    child.stderr.on('data', handle);
+    child.on('error', (e) => finish(-1, `Could not start k6 (${e.message}). Install k6 and set its path in Settings.`));
+    child.on('close', (code) => finish(code));
+
+    function finish(code, err) {
+      if (done) return;
+      done = true;
+      clearTimeout(hardLimit);
+      let summary = null;
+      try { summary = parseSummary(JSON.parse(fs.readFileSync(sumPath, 'utf8'))); } catch { /* no summary */ }
+      let error = err || null;
+      if (!error && stopReason) error = stopReason;
+      else if (!error && code !== 0 && code !== 99) error = `k6 exited with code ${code}: ${tail.trim().split('\n').slice(-2).join(' ')}`.slice(0, 400);
+      resolve({ ok: !!summary && !error, error, exitCode: code, summary });
+    }
+  });
+}

@@ -1,0 +1,414 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { createRequire } from 'node:module';
+import { Launcher } from 'chrome-launcher';
+import { all, get, run, tx, now, parse, log, getSettings, setMeta, usage, DATA_DIR, DIRS, SCHEMA_VERSION } from './db.js';
+import { DEVICES, NETWORKS } from './presets.js';
+import { runLighthouse, cleanupOrphanChrome } from './tools/lighthouse.js';
+import { runPsi, getCrux } from './tools/google.js';
+import { normalizeProfile, buildPlan, runK6, k6Version } from './tools/k6.js';
+import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
+import { safeRmSync } from './util.js';
+import { crawl } from './tools/crawl.js';
+
+const require = createRequire(import.meta.url);
+export const LH_VERSION = require('lighthouse/package.json').version;
+
+let busy = false;
+let ctx = null; // the running batch: { batchId, cancelled, control }
+
+// ---------- queueing ----------
+export function queuePlan(planId, trigger = 'manual', slotId = null) {
+  const plan = get('SELECT * FROM plans WHERE id = ?', planId);
+  if (!plan) throw new Error('Plan not found');
+  const cfg = parse(plan.config);
+  let k6 = null;
+  if (cfg.k6ProfileId) {
+    const p = get('SELECT * FROM k6_profiles WHERE id = ?', cfg.k6ProfileId);
+    if (p) k6 = { id: p.id, name: p.name, profile: parse(p.config) };
+  }
+  const s = getSettings();
+  const regions = (s.regions || []).filter((r) => cfg.regions.includes(r.id)).map(({ id, label, country }) => ({ id, label, country }));
+  const r = run(`INSERT OR IGNORE INTO batches(plan_id, profile_id, name, kind, trigger, slot_id, status, config, created_at)
+    VALUES (?, ?, ?, 'audit', ?, ?, 'queued', ?, ?)`, plan.id, k6?.id ?? null, plan.name, trigger, slotId, JSON.stringify({ plan: cfg, k6, regions }), now());
+  return r.changes ? Number(r.lastInsertRowid) : null;
+}
+
+export function queueLoad(profileId, trigger = 'manual') {
+  const p = get('SELECT * FROM k6_profiles WHERE id = ?', profileId);
+  if (!p) throw new Error('Load test profile not found');
+  const r = run(`INSERT INTO batches(profile_id, name, kind, trigger, status, config, created_at) VALUES (?, ?, 'load', ?, 'queued', ?, ?)`,
+    p.id, p.name, trigger, JSON.stringify({ k6: { id: p.id, name: p.name, profile: parse(p.config) } }), now());
+  return Number(r.lastInsertRowid);
+}
+
+export function cancelBatch(id) {
+  const b = get('SELECT status FROM batches WHERE id = ?', id);
+  if (!b) return { ok: false, error: 'Batch not found' };
+  if (b.status === 'queued') {
+    run("UPDATE batches SET status = 'cancelled', finished_at = ?, error = 'Cancelled before start' WHERE id = ?", now(), id);
+    return { ok: true };
+  }
+  if (ctx && ctx.batchId === id) {
+    ctx.cancelled = true;
+    ctx.control.kill?.();
+    log(id, 'warn', 'Stop requested by user');
+    return { ok: true };
+  }
+  return { ok: false, error: `Batch is ${b.status}; nothing to stop` };
+}
+
+export function runnerState() { return { busy, batchId: ctx?.batchId ?? null }; }
+
+// ---------- startup ----------
+/** Ends a batch that can no longer continue, closing its open steps so nothing looks like it is still running. */
+function abandonBatch(id, status, error) {
+  tx(() => {
+    run('UPDATE batches SET status = ?, finished_at = ?, error = ?, progress = NULL WHERE id = ?', status, now(), error, id);
+    run("UPDATE steps SET status = 'interrupted', finished_at = ? WHERE batch_id = ? AND status = 'running'", now(), id);
+    run("UPDATE steps SET status = 'skipped', reason = ? WHERE batch_id = ? AND status = 'pending'", status === 'interrupted' ? 'Batch was interrupted' : 'Batch stopped by an internal error', id);
+  });
+}
+
+export function recoverOnStartup() {
+  const stuck = all("SELECT id FROM batches WHERE status = 'running'");
+  for (const b of stuck) {
+    abandonBatch(b.id, 'interrupted', 'The app stopped while this batch was running. Results up to that point are kept.');
+    log(b.id, 'warn', 'Marked as interrupted after restart');
+  }
+  cleanupOrphanChrome((m) => log(null, 'warn', m));
+}
+
+export function startRunner() {
+  setInterval(() => setMeta('heartbeat', now()), 5000);
+  setMeta('heartbeat', now());
+  setInterval(tick, 2000);
+}
+
+async function tick() {
+  if (busy) return;
+  const b = get("SELECT * FROM batches WHERE status = 'queued' ORDER BY id LIMIT 1");
+  if (b) await execute(b);
+}
+
+async function execute(b) {
+  busy = true;
+  try { await runBatch(b); } catch (e) {
+    log(b.id, 'error', `Batch crashed: ${e.stack || e.message}`);
+    try { ctx?.control.kill?.(); } catch { /* best effort */ }
+    abandonBatch(b.id, 'failed', String(e.message).slice(0, 500));
+  } finally { busy = false; ctx = null; }
+}
+
+/** Runs one queued batch to completion without the timer loop (CLI agent and tests). */
+export async function runBatchById(id) {
+  const b = get('SELECT * FROM batches WHERE id = ?', id);
+  if (!b) throw new Error(`Batch #${id} not found`);
+  if (b.status !== 'queued') throw new Error(`Batch #${id} is ${b.status}, not queued`);
+  await execute(b);
+}
+
+// ---------- helpers ----------
+const setProgress = (id, p) => run('UPDATE batches SET progress = ? WHERE id = ?', JSON.stringify({ ...p, at: now() }), id);
+function markStep(id, status, extra = {}) {
+  const sets = ['status = ?'], vals = [status];
+  for (const [k, v] of Object.entries(extra)) { sets.push(`${k} = ?`); vals.push(v); }
+  if (status === 'running') { sets.push('started_at = ?'); vals.push(now()); }
+  if (!['running', 'pending'].includes(status)) { sets.push('finished_at = ?'); vals.push(now()); }
+  run(`UPDATE steps SET ${sets.join(', ')} WHERE id = ?`, ...vals, id);
+}
+function addStep(batchId, seq, tool, label, f = {}) {
+  const r = run(`INSERT INTO steps(batch_id, seq, tool, label, url, device, network, region, status, runs_total)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`, batchId, seq, tool, label, f.url ?? null, f.device ?? null, f.network ?? null, f.region ?? null, f.runs ?? 0);
+  return { id: Number(r.lastInsertRowid), tool, label, ...f };
+}
+function saveMeasurement(m) {
+  run(`INSERT INTO measurements(batch_id, step_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, artifact, error, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, m.batchId, m.stepId, m.tool, m.url ?? null, m.device ?? null, m.network ?? null, m.region ?? null,
+  m.runIndex ?? 0, m.warmup ? 1 : 0, m.ok ? 1 : 0, JSON.stringify(m.metrics ?? null), JSON.stringify(m.env ?? null), m.artifact ?? null, m.error ?? null, now());
+}
+function writeArtifact(batchId, name, data) {
+  const dir = path.join(DIRS.artifacts, String(batchId));
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${name}.json.gz`);
+  fs.writeFileSync(file, zlib.gzipSync(JSON.stringify(data)));
+  return path.relative(DATA_DIR, file);
+}
+const shortUrl = (u) => { try { const x = new URL(u); return x.host + (x.pathname === '/' ? '' : x.pathname); } catch { return u; } };
+
+// ---------- the batch ----------
+async function runBatch(b) {
+  const cfgAll = parse(b.config, {});
+  const s = getSettings();
+  ctx = { batchId: b.id, cancelled: false, control: {} };
+  const id = b.id;
+  const L = (msg, level = 'info') => log(id, level, msg);
+
+  const env = {
+    schemaVersion: SCHEMA_VERSION, node: process.version, os: `${os.platform()} ${os.release()} (${os.arch()})`,
+    cpu: os.cpus()[0]?.model?.trim(), cpuCount: os.cpus().length, memoryGB: Math.round(os.totalmem() / 1073741824),
+    lighthouse: LH_VERSION, host: os.hostname(),
+  };
+  run("UPDATE batches SET status = 'running', started_at = ?, env = ? WHERE id = ?", now(), JSON.stringify(env), id);
+  L(`Started ${b.kind === 'load' ? 'load test' : 'audit batch'} "${b.name}" (${b.trigger})`);
+
+  // Build the full step list first, so progress shows everything that will happen.
+  const plan = cfgAll.plan;
+  const k6cfg = cfgAll.k6;
+  let seq = 0;
+  // Page discovery runs first, so the step list below covers every page that will be tested.
+  let pages = plan ? plan.urls : [];
+  if (b.kind === 'audit' && plan.crawl?.enabled) {
+    const c = plan.crawl;
+    const st = addStep(id, seq++, 'crawl', `Discover pages: ${c.depth} link level${c.depth > 1 ? 's' : ''} deep, up to ${c.maxPages} pages, ${c.scope === 'site' ? 'whole site' : 'inside the start folder'}`);
+    markStep(st.id, 'running');
+    setProgress(id, { stepId: st.id, label: 'Discovering pages' });
+    try {
+      const r = await crawl(plan.urls, c, { log: (m) => L(m, 'warn'), isCancelled: () => ctx.cancelled });
+      pages = r.urls;
+      env.crawl = { depth: c.depth, maxPages: c.maxPages, scope: c.scope, found: r.urls.length, fetched: r.fetched, truncated: r.truncated, maxDepthReached: r.maxDepthReached, skipped: r.skipped, urls: r.urls };
+      const sk = Object.entries(r.skipped).filter(([, v]) => v).map(([k, v]) => `${v} ${{ outOfScope: 'outside scope', robots: 'blocked by robots.txt', excluded: 'excluded', notHtml: 'not web pages', failed: 'failed to load' }[k]}`);
+      markStep(st.id, 'done', { runs_total: r.urls.length, runs_done: r.urls.length,
+        reason: `Found ${r.urls.length} page${r.urls.length === 1 ? '' : 's'}, reached depth ${r.maxDepthReached}${r.truncated ? `, stopped at the ${c.maxPages}-page limit` : ''}${sk.length ? `. Skipped: ${sk.join(', ')}` : ''}` });
+      L(`Discovered ${r.urls.length} pages (depth ${r.maxDepthReached} of ${c.depth})`);
+    } catch (e) {
+      markStep(st.id, 'failed', { reason: `Discovery failed, testing the start pages only: ${e.message}` });
+      L(`Discovery failed: ${e.message}`, 'warn');
+    }
+    run('UPDATE batches SET env = ? WHERE id = ?', JSON.stringify(env), id);
+  }
+  const steps = { preflight: addStep(id, seq++, 'preflight', 'Pre-flight checks'), crux: [], psi: [], regions: [], k6: null };
+  const regionLabel = (r) => (r === 'local' ? (plan?.regionLabel || 'local') : r);
+  if (b.kind === 'audit') {
+    const formFactors = [...new Set(plan.devices.map((d) => DEVICES[d].cruxFormFactor))];
+    if (plan.crux.enabled) for (const url of plan.urls) for (const ff of formFactors) steps.crux.push(addStep(id, seq++, 'crux', `Real-user data (CrUX): ${shortUrl(url)}, ${ff.toLowerCase()}`, { url, device: ff, network: 'field', region: 'google' }));
+    if (plan.psi.enabled) for (const url of plan.urls) for (const st of plan.psi.strategies) steps.psi.push(addStep(id, seq++, 'psi', `PageSpeed Insights: ${shortUrl(url)}, ${st}`, { url, device: `psi-${st}`, network: 'psi', region: 'google' }));
+    for (const r of plan.regions) {
+      const region = r === 'local' ? null : (s.regions || []).find((x) => x.id === r) || { id: r, missing: true };
+      const entry = { region, label: regionLabel(r), connect: region ? addStep(id, seq++, 'region', `Switch region to ${r}`, { region: r }) : null, lh: [] };
+      for (const url of pages) for (const d of plan.devices) for (const n of plan.networks) {
+        entry.lh.push(addStep(id, seq++, 'lighthouse', `Lighthouse: ${shortUrl(url)}, ${DEVICES[d].label}, ${NETWORKS[n].label}${r === 'local' ? '' : `, ${r}`}`,
+          { url, device: d, network: n, region: entry.label, runs: plan.runs + (plan.warmup ? 1 : 0) }));
+      }
+      steps.regions.push(entry);
+    }
+  }
+  if (k6cfg) steps.k6 = addStep(id, seq++, 'k6', `Load test (k6): ${k6cfg.name}`, { region: 'local' });
+
+  const skip = (st, reason) => markStep(st.id, 'skipped', { reason });
+  const allSteps = () => [...steps.crux, ...steps.psi, ...steps.regions.flatMap((r) => [r.connect, ...r.lh].filter(Boolean)), steps.k6].filter(Boolean);
+
+  // ---------- pre-flight ----------
+  markStep(steps.preflight.id, 'running');
+  setProgress(id, { label: 'Pre-flight checks' });
+  const notes = [];
+  let fatal = null;
+  try {
+    const st = fs.statfsSync(DATA_DIR);
+    const freeMB = (st.bavail * st.bsize) / 1048576;
+    if (freeMB < s.minFreeDiskMB) fatal = `Only ${Math.round(freeMB)} MB of disk space left (minimum ${s.minFreeDiskMB} MB)`;
+  } catch { notes.push('Could not read free disk space'); }
+
+  const lhSteps = steps.regions.flatMap((r) => r.lh);
+  if (!fatal && lhSteps.length) {
+    const chromeOk = s.chromePath ? fs.existsSync(s.chromePath) : Launcher.getInstallations().length > 0;
+    if (!chromeOk) { for (const x of lhSteps) skip(x, 'Chrome was not found. Install Chrome or set its path in Settings.'); notes.push('Chrome not found: Lighthouse skipped'); }
+  }
+  const urls = plan ? plan.urls : [];
+  for (const url of urls) {
+    if (fatal) break;
+    const reach = await checkReachable(url);
+    if (!reach.ok) {
+      const localLh = steps.regions.filter((r) => !r.region).flatMap((r) => r.lh);
+      for (const x of [...steps.psi, ...localLh].filter((x) => x.url === url)) skip(x, `Page not reachable from this machine: ${reach.reason}`);
+      notes.push(`${shortUrl(url)} unreachable (${reach.reason})`);
+    }
+  }
+  if (!fatal && steps.psi.length) {
+    const left = s.psiDailyBudget - usage('psi');
+    steps.psi.forEach((x, i) => { if (i >= left) skip(x, `Daily PSI budget used (${s.psiDailyBudget}/day)`); });
+    if (left < steps.psi.length) notes.push(`PSI budget allows ${Math.max(0, left)} of ${steps.psi.length} calls`);
+    if (!s.googleApiKey) notes.push('No Google API key: PSI uses the small shared quota and may be refused');
+  }
+  if (!fatal && steps.crux.length && !s.googleApiKey) { for (const x of steps.crux) skip(x, 'CrUX needs a Google API key (Settings)'); notes.push('CrUX skipped: no API key'); }
+  let k6Plan = null;
+  if (!fatal && steps.k6) {
+    const ver = await k6Version(s.k6Path);
+    if (!ver) { skip(steps.k6, 'k6 was not found. Install k6 or set its path in Settings.'); notes.push('k6 not found'); }
+    else {
+      env.k6 = ver;
+      const built = buildPlan(normalizeProfile(k6cfg.profile), s);
+      if (built.errors.length) { skip(steps.k6, built.errors.join(' ')); notes.push('Load test blocked by safety limits'); }
+      else k6Plan = built.plan;
+    }
+  }
+  if (plan?.regions.some((r) => r !== 'local')) {
+    const info = await exitInfo();
+    env.localExit = info;
+    if (!info) notes.push('Could not read the local exit IP; region checks are weaker');
+  }
+  run('UPDATE batches SET env = ? WHERE id = ?', JSON.stringify(env), id);
+  if (fatal) {
+    markStep(steps.preflight.id, 'failed', { reason: fatal });
+    for (const x of allSteps()) skip(x, 'Pre-flight check failed');
+    L(fatal, 'error');
+    return finishBatch(id, fatal);
+  }
+  markStep(steps.preflight.id, notes.length ? 'partial' : 'done', { reason: notes.join('; ') || null });
+  if (notes.length) L(`Pre-flight notes: ${notes.join('; ')}`, 'warn');
+
+  const pending = (st) => get('SELECT status FROM steps WHERE id = ?', st.id)?.status === 'pending';
+  const stopIfCancelled = () => {
+    if (!ctx.cancelled) return false;
+    for (const x of allSteps()) if (pending(x)) skip(x, 'Batch stopped by user');
+    return true;
+  };
+
+  // ---------- CrUX (cached, no load on your site) ----------
+  for (const st of steps.crux) {
+    if (stopIfCancelled()) return finishBatch(id);
+    if (!pending(st)) continue;
+    markStep(st.id, 'running');
+    setProgress(id, { stepId: st.id, label: st.label });
+    try {
+      const r = await getCrux(st.url, st.device, s.googleApiKey, s.cruxCacheHours, () => {
+        if (usage('crux') >= s.cruxDailyBudget) throw new Error(`Daily CrUX budget used (${s.cruxDailyBudget}/day)`);
+      });
+      if (!r.data) {
+        saveMeasurement({ batchId: id, stepId: st.id, tool: 'crux', url: st.url, device: st.device, network: 'field', region: 'google', ok: false, error: 'No real-user data for this page or its origin' });
+        markStep(st.id, 'done', { reason: 'Google has no real-user data for this page or its origin (not enough traffic)', runs_total: 1, runs_done: 1 });
+      } else {
+        saveMeasurement({ batchId: id, stepId: st.id, tool: 'crux', url: st.url, device: st.device, network: 'field', region: 'google', ok: true,
+          metrics: { ...r.data, cached: r.cached, fetchedAt: r.fetchedAt } });
+        markStep(st.id, 'done', { reason: r.cached ? `Cached copy from ${r.fetchedAt.slice(0, 16).replace('T', ' ')} UTC` : null, runs_total: 1, runs_done: 1 });
+      }
+    } catch (e) {
+      saveMeasurement({ batchId: id, stepId: st.id, tool: 'crux', url: st.url, device: st.device, network: 'field', region: 'google', ok: false, error: e.message });
+      markStep(st.id, 'failed', { reason: e.message, runs_total: 1, runs_failed: 1 });
+      L(`CrUX failed: ${e.message}`, 'warn');
+    }
+  }
+
+  // ---------- PSI (Google's servers load your page) ----------
+  for (const st of steps.psi) {
+    if (stopIfCancelled()) return finishBatch(id);
+    if (!pending(st)) continue;
+    markStep(st.id, 'running', { runs_total: 1 });
+    setProgress(id, { stepId: st.id, label: st.label });
+    try {
+      const r = await runPsi(st.url, st.device.replace('psi-', ''), s.googleApiKey, s.psiDailyBudget);
+      const artifact = writeArtifact(id, `psi-${st.id}`, { metrics: r.metrics, env: r.env, issues: r.issues });
+      saveMeasurement({ batchId: id, stepId: st.id, tool: 'psi', url: st.url, device: st.device, network: 'psi', region: 'google', ok: r.ok, metrics: r.metrics, env: r.env, artifact, error: r.error });
+      markStep(st.id, r.ok ? 'done' : 'failed', { runs_done: r.ok ? 1 : 0, runs_failed: r.ok ? 0 : 1, reason: r.error });
+    } catch (e) {
+      saveMeasurement({ batchId: id, stepId: st.id, tool: 'psi', url: st.url, device: st.device, network: 'psi', region: 'google', ok: false, error: e.message });
+      markStep(st.id, 'failed', { reason: e.message, runs_failed: 1 });
+      L(`PSI failed: ${e.message}`, 'warn');
+    }
+  }
+
+  // ---------- Lighthouse, region by region ----------
+  for (const reg of steps.regions) {
+    if (stopIfCancelled()) return finishBatch(id);
+    if (reg.region) {
+      const st = reg.connect;
+      markStep(st.id, 'running');
+      setProgress(id, { stepId: st.id, label: st.label });
+      try {
+        if (reg.region.missing) throw new Error('Region is no longer configured in Settings');
+        const info = await connectRegion(reg.region, env.localExit?.ip, L);
+        const blocked = [];
+        for (const url of plan.urls) {
+          const reach = await checkReachable(url);
+          if (!reach.ok) { blocked.push(url); for (const x of reg.lh.filter((l) => l.url === url)) skip(x, `Not reachable through ${reg.region.id}: ${reach.reason}`); }
+        }
+        markStep(st.id, blocked.length ? 'partial' : 'done', { reason: `Exit ${info.country || '?'} ${info.city || ''} ${info.ip}`.trim() + (blocked.length ? `; ${blocked.length} page(s) blocked or unreachable` : '') });
+        run('INSERT INTO logs(batch_id, ts, level, msg) VALUES (?, ?, ?, ?)', id, now(), 'info', `Region ${reg.region.id} exit: ${JSON.stringify(info)}`);
+      } catch (e) {
+        markStep(st.id, 'failed', { reason: e.message });
+        for (const x of reg.lh) if (pending(x)) skip(x, `Region switch failed: ${e.message}`);
+        L(`Region ${reg.region.id} failed: ${e.message}`, 'warn');
+      }
+    }
+    try {
+      for (const st of reg.lh) {
+        if (stopIfCancelled()) break;
+        if (!pending(st)) continue;
+        await runLighthouseStep(id, st, plan, s, L);
+      }
+    } finally {
+      if (reg.region && !reg.region.missing) {
+        try { await disconnectRegion(reg.region, env.localExit?.ip, L); } catch (e) {
+          L(e.message, 'error');
+          for (const x of allSteps()) if (pending(x)) skip(x, 'Could not return to the local connection');
+          return finishBatch(id, e.message);
+        }
+      }
+    }
+    if (ctx.cancelled) return finishBatch(id);
+  }
+
+  // ---------- k6 (always last, always alone) ----------
+  if (steps.k6 && pending(steps.k6) && k6Plan) {
+    if (stopIfCancelled()) return finishBatch(id);
+    const st = steps.k6;
+    markStep(st.id, 'running', { runs_total: 1 });
+    L(`Load test starting: ${k6cfg.profile.type}, peak ${k6Plan.peakVUs} users, about ${Math.ceil(k6Plan.seconds / 60)} min`);
+    const started = Date.now();
+    const r = await runK6({
+      plan: k6Plan, k6Path: s.k6Path, workDir: path.join(DIRS.tmp, `k6-${id}`), control: ctx.control,
+      onProgress: (p) => setProgress(id, { stepId: st.id, label: st.label, k6: { ...p, plannedSec: k6Plan.seconds } }),
+      onLine: (l) => L(`k6: ${l}`, 'warn'),
+    });
+    const metrics = r.summary ? { ...r.summary, type: k6cfg.profile.type, peakVUs: k6Plan.peakVUs, plannedSec: k6Plan.seconds, exitCode: r.exitCode, profile: k6cfg.profile } : null;
+    const artifact = metrics ? writeArtifact(id, `k6-${st.id}`, metrics) : null;
+    saveMeasurement({ batchId: id, stepId: st.id, tool: 'k6', url: k6cfg.profile.journey?.[0]?.url, device: k6cfg.profile.type, network: '-', region: 'local',
+      ok: !!r.summary && !r.error, metrics, env: { k6: env.k6, durationSec: (Date.now() - started) / 1000 }, artifact, error: r.error });
+    if (!r.summary) markStep(st.id, ctx.cancelled ? 'cancelled' : 'failed', { reason: r.error || 'No summary produced', runs_failed: 1 });
+    else if (r.error) markStep(st.id, ctx.cancelled ? 'cancelled' : 'partial', { reason: r.error, runs_done: 1 });
+    else markStep(st.id, r.summary.thresholdsPassed ? 'done' : 'partial', { reason: r.summary.thresholdsPassed ? null : 'One or more thresholds failed', runs_done: 1 });
+    safeRmSync(path.join(DIRS.tmp, `k6-${id}`));
+  }
+  return finishBatch(id);
+}
+
+async function runLighthouseStep(id, st, plan, s, L) {
+  const total = plan.runs + (plan.warmup ? 1 : 0);
+  markStep(st.id, 'running', { runs_total: total });
+  let okRuns = 0, failedRuns = 0;
+  for (let i = 0; i < total; i++) {
+    if (ctx.cancelled) break;
+    const warm = plan.warmup && i === 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      setProgress(id, { stepId: st.id, label: st.label, run: i + 1, of: total, warmup: warm, warmupPlan: !!plan.warmup, attempt });
+      const name = `lh-${st.id}-${i}${attempt ? `-retry${attempt}` : ''}`;
+      const outPath = path.join(DIRS.artifacts, String(id), `${name}.json.gz`);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      const r = await runLighthouse({ url: st.url, deviceId: st.device, networkId: st.network, method: plan.method, outPath, chromePath: s.chromePath || undefined, timeoutSec: s.lighthouseTimeoutSec, control: ctx.control });
+      saveMeasurement({ batchId: id, stepId: st.id, tool: 'lighthouse', url: st.url, device: st.device, network: st.network, region: st.region,
+        runIndex: i, warmup: warm, ok: r.ok, metrics: r.metrics, env: r.env, artifact: fs.existsSync(outPath) ? path.relative(DATA_DIR, outPath) : null, error: r.error });
+      if (r.ok) { if (!warm) okRuns++; break; }
+      L(`Run ${i + 1}/${total} failed${attempt ? ' again' : ', retrying once'}: ${r.error}`, 'warn');
+      if (ctx.cancelled) break;
+      if (attempt === 1 && !warm) failedRuns++;
+    }
+    run('UPDATE steps SET runs_done = ?, runs_failed = ? WHERE id = ?', okRuns, failedRuns, st.id);
+  }
+  const status = ctx.cancelled ? 'cancelled' : okRuns === plan.runs ? 'done' : okRuns > 0 ? 'partial' : 'failed';
+  markStep(st.id, status, { runs_done: okRuns, runs_failed: failedRuns, reason: failedRuns ? `${failedRuns} run(s) failed after a retry` : null });
+}
+
+function finishBatch(id, error = null) {
+  const st = all("SELECT status FROM steps WHERE batch_id = ? AND tool != 'preflight'", id).map((r) => r.status);
+  let status;
+  if (ctx?.cancelled) status = 'cancelled';
+  else if (error && !st.some((x) => x === 'done' || x === 'partial')) status = 'failed';
+  else if (st.length && st.every((x) => x === 'done')) status = 'done';
+  else if (st.some((x) => x === 'done' || x === 'partial')) status = 'partial';
+  else status = 'failed';
+  run('UPDATE batches SET status = ?, finished_at = ?, error = COALESCE(?, error), progress = NULL WHERE id = ?', status, now(), error, id);
+  log(id, status === 'done' ? 'info' : 'warn', `Finished: ${status}`);
+  return status;
+}

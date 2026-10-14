@@ -1,0 +1,193 @@
+// Runner state machine, driven by the scripted fake Lighthouse child (real processes, no Chrome).
+import { TEST_DATA } from '../helpers/tmpdata.js';
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { all, get, run, now, saveSettings, writeLocalConfig, DIRS } from '../../src/db.js';
+import { queuePlan, queueLoad, cancelBatch, runBatchById, recoverOnStartup } from '../../src/runner.js';
+import { normalizePlan, normalizeSchedule } from '../../src/plans.js';
+import { isAlive, sleep } from '../../src/util.js';
+import { startSite } from '../helpers/site.js';
+
+let site;
+before(async () => { site = await startSite(); });
+after(async () => { await site.close(); });
+beforeEach(() => {
+  saveSettings({ lighthouseTimeoutSec: 20, minFreeDiskMB: 50, psiDailyBudget: 20 });
+  writeLocalConfig({ chromePath: process.execPath, k6Path: path.join(TEST_DATA, 'no-k6-here') });
+});
+
+function plan(cfg, name = 'p') {
+  const p = normalizePlan({ devices: ['moto-g-power'], networks: ['slow-4g'], runs: 3, warmup: false, ...cfg }, { regions: [] });
+  assert.deepEqual(p.errors, []);
+  return Number(run('INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)', name, JSON.stringify(p.config), JSON.stringify(normalizeSchedule({}, { defaultTimezone: 'UTC' }).schedule), now(), now()).lastInsertRowid);
+}
+const u = (q) => `${site.origin}/?${q}`;
+async function runPlan(cfg) { const id = queuePlan(plan(cfg), 'manual'); await runBatchById(id); return id; }
+const batch = (id) => get('SELECT * FROM batches WHERE id = ?', id);
+const steps = (id, tool) => all('SELECT * FROM steps WHERE batch_id = ? AND tool = ? ORDER BY seq', id, tool);
+const meas = (id) => all("SELECT * FROM measurements WHERE batch_id = ? AND tool = 'lighthouse' ORDER BY id", id);
+
+/** After a batch: no Chrome stand-ins alive, no Chrome profile or job files left, PID list empty. */
+async function assertClean() {
+  await sleep(2500); // temp folders are removed 1.5 s after each run
+  const pidFile = path.join(DIRS.tmp, 'fake-chrome-pids.txt');
+  const pids = fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : [];
+  for (const pid of pids) assert.equal(isAlive(pid), false, `Chrome stand-in ${pid} still running`);
+  const left = fs.readdirSync(DIRS.tmp).filter((n) => n.startsWith('perfwatch-chrome-') || n.startsWith('job-'));
+  assert.deepEqual(left, []);
+  const tracked = JSON.parse(fs.readFileSync(path.join(DIRS.tmp, 'chrome-pids.json'), 'utf8'));
+  assert.deepEqual(tracked, []);
+}
+
+test('successful runs: warm-up excluded, step and batch done, nothing left behind', async () => {
+  const id = await runPlan({ urls: [u('fake=ok&lcp=2100')], warmup: true });
+  assert.equal(batch(id).status, 'done');
+  const [st] = steps(id, 'lighthouse');
+  assert.deepEqual([st.status, st.runs_total, st.runs_done, st.runs_failed], ['done', 4, 3, 0]);
+  const m = meas(id);
+  assert.equal(m.length, 4);
+  assert.equal(m.filter((x) => x.warmup).length, 1);
+  assert.equal(JSON.parse(m[1].metrics).lcp, 2100);
+  assert.ok(m.every((x) => x.artifact && fs.existsSync(path.join(TEST_DATA, x.artifact))));
+  await assertClean();
+});
+
+test('a failed run is retried once and then succeeds', async () => {
+  const id = await runPlan({ urls: [u('fake=flaky&id=retry1')], runs: 1 });
+  assert.equal(batch(id).status, 'done');
+  const m = meas(id);
+  assert.deepEqual(m.map((x) => x.ok), [0, 1]);
+  assert.match(m[0].error, /Scripted failure/);
+});
+
+test('runs that fail twice are counted; one bad page makes the batch partial', async () => {
+  const id = await runPlan({ urls: [u('fake=ok'), u('fake=fail')], runs: 2 });
+  assert.equal(batch(id).status, 'partial');
+  const [good, bad] = steps(id, 'lighthouse');
+  assert.equal(good.status, 'done');
+  assert.deepEqual([bad.status, bad.runs_done, bad.runs_failed], ['failed', 0, 2]);
+  assert.equal(meas(id).filter((x) => !x.ok).length, 4); // 2 runs × (attempt + retry)
+  const all = await runPlan({ urls: [u('fake=fail')], runs: 1 });
+  assert.equal(batch(all).status, 'failed');
+});
+
+test('a hung audit times out, and both the worker and Chrome are killed', async () => {
+  saveSettings({ lighthouseTimeoutSec: 2 });
+  const id = await runPlan({ urls: [u('fake=hang')], runs: 1 });
+  const m = meas(id);
+  assert.equal(m.length, 2);
+  assert.ok(m.every((x) => /Timed out after 2s/.test(x.error)));
+  assert.equal(batch(id).status, 'failed');
+  await assertClean();
+});
+
+test('a crashed audit (no result message) is recorded as a failure', async () => {
+  const id = await runPlan({ urls: [u('fake=crash')], runs: 1 });
+  assert.equal(meas(id).length, 2);
+  assert.ok(meas(id).every((x) => !x.ok && x.error));
+  await assertClean();
+});
+
+test('Stop ends the current run at once and skips the rest', async () => {
+  const id = queuePlan(plan({ urls: [u('fake=hang'), u('fake=ok')], runs: 3 }), 'manual');
+  const done = runBatchById(id);
+  for (let i = 0; i < 200 && !all("SELECT 1 FROM steps WHERE batch_id = ? AND tool = 'lighthouse' AND status = 'running'", id).length; i++) await sleep(50);
+  await sleep(400); // let the worker start
+  const t0 = Date.now();
+  assert.deepEqual(cancelBatch(id), { ok: true });
+  await done;
+  assert.ok(Date.now() - t0 < 5000, 'stop took too long');
+  assert.equal(batch(id).status, 'cancelled');
+  const [first, second] = steps(id, 'lighthouse');
+  assert.equal(first.status, 'cancelled');
+  assert.equal(second.status, 'skipped');
+  assert.match(second.reason, /stopped by user/);
+  assert.ok(meas(id).some((x) => /Stopped by user/.test(x.error)));
+  await assertClean();
+});
+
+test('a queued batch can be cancelled before it starts', () => {
+  const id = queuePlan(plan({ urls: [u('fake=ok')] }), 'manual');
+  assert.deepEqual(cancelBatch(id), { ok: true });
+  assert.equal(batch(id).status, 'cancelled');
+  assert.equal(cancelBatch(id).ok, false);
+});
+
+test('pre-flight: missing Chrome skips Lighthouse steps', async () => {
+  writeLocalConfig({ chromePath: path.join(TEST_DATA, 'no-chrome.exe') });
+  const id = await runPlan({ urls: [u('fake=ok')] });
+  const [st] = steps(id, 'lighthouse');
+  assert.equal(st.status, 'skipped');
+  assert.match(st.reason, /Chrome was not found/);
+  assert.equal(batch(id).status, 'failed');
+});
+
+test('pre-flight: too little disk space stops the batch cleanly', async () => {
+  saveSettings({ minFreeDiskMB: 1e12 });
+  const id = await runPlan({ urls: [u('fake=ok')] });
+  assert.equal(batch(id).status, 'failed');
+  assert.match(batch(id).error, /disk space/);
+  assert.equal(steps(id, 'preflight')[0].status, 'failed');
+  assert.equal(steps(id, 'lighthouse')[0].status, 'skipped');
+  assert.equal(meas(id).length, 0);
+});
+
+test('pre-flight: unreachable pages and challenge pages are skipped, not measured', async () => {
+  const id = await runPlan({ urls: [`${site.origin}/broken`, `${site.origin}/challenge`, u('fake=ok')], runs: 1 });
+  const [broken, challenge, okStep] = steps(id, 'lighthouse');
+  assert.match(broken.reason, /HTTP 500/);
+  assert.match(challenge.reason, /challenge page/);
+  assert.equal(okStep.status, 'done');
+  assert.equal(batch(id).status, 'partial');
+});
+
+test('pre-flight: PSI budget and missing API key skip Google steps; missing k6 skips the load test', async () => {
+  saveSettings({ psiDailyBudget: 0 });
+  const k6 = Number(run("INSERT INTO k6_profiles(name, config, created_at, updated_at) VALUES ('k', ?, ?, ?)", JSON.stringify({ type: 'smoke', permission: true, journey: [{ url: site.origin }] }), now(), now()).lastInsertRowid);
+  const id = await runPlan({ urls: [u('fake=ok')], runs: 1, psi: { enabled: true, strategies: ['mobile'] }, crux: { enabled: true }, k6ProfileId: k6 });
+  assert.match(steps(id, 'psi')[0].reason, /Daily PSI budget/);
+  assert.match(steps(id, 'crux')[0].reason, /API key/);
+  assert.match(steps(id, 'k6')[0].reason, /k6 was not found/);
+  assert.equal(batch(id).status, 'partial');
+  const load = queueLoad(k6);
+  await runBatchById(load);
+  assert.equal(batch(load).status, 'failed');
+});
+
+test('page discovery feeds the step list', async () => {
+  const id = await runPlan({ urls: [`${site.origin}/docs/a?fake=ok`], runs: 1, crawl: { enabled: true, depth: 1, maxPages: 3, ignoreQuery: false } });
+  const lh = steps(id, 'lighthouse');
+  assert.ok(lh.length >= 2, lh.map((s) => s.url).join(' '));
+  assert.equal(steps(id, 'crawl')[0].status, 'done');
+});
+
+test('a crash inside the runner leaves no step looking busy', async () => {
+  // A config that passes the database but breaks the runner (unknown device).
+  const id = Number(run(`INSERT INTO batches(name, kind, trigger, status, config, created_at) VALUES ('bad', 'audit', 'manual', 'queued', ?, ?)`,
+    JSON.stringify({ plan: { urls: [u('fake=ok')], devices: ['nope'], networks: ['slow-4g'], runs: 1, regions: ['local'], psi: { enabled: false }, crux: { enabled: true }, crawl: { enabled: false } } }), now()).lastInsertRowid);
+  await runBatchById(id);
+  assert.equal(batch(id).status, 'failed');
+  assert.deepEqual(all("SELECT status FROM steps WHERE batch_id = ? AND status IN ('running', 'pending')", id), []);
+});
+
+test('restart recovery: running batches become interrupted and leftover Chrome is killed', async () => {
+  const id = Number(run(`INSERT INTO batches(name, kind, trigger, status, config, created_at) VALUES ('r', 'audit', 'manual', 'running', '{}', ?)`, now()).lastInsertRowid);
+  run("INSERT INTO steps(batch_id, seq, tool, label, status) VALUES (?, 0, 'lighthouse', 'a', 'running')", id);
+  run("INSERT INTO steps(batch_id, seq, tool, label, status) VALUES (?, 1, 'lighthouse', 'b', 'pending')", id);
+  // An orphaned "Chrome" from a previous crash, recognisable by its profile folder argument.
+  const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)', path.join(DIRS.tmp, 'perfwatch-chrome-orphan')], { stdio: 'ignore', windowsHide: true });
+  const stranger = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], { stdio: 'ignore', windowsHide: true });
+  fs.writeFileSync(path.join(DIRS.tmp, 'chrome-pids.json'), JSON.stringify([orphan.pid, stranger.pid]));
+  await sleep(300);
+  try {
+    recoverOnStartup();
+    assert.equal(batch(id).status, 'interrupted');
+    assert.deepEqual(steps(id, 'lighthouse').map((s) => s.status), ['interrupted', 'skipped']);
+    await sleep(500);
+    assert.equal(isAlive(orphan.pid), false, 'orphaned Chrome should be killed');
+    assert.equal(isAlive(stranger.pid), true, 'a process without our profile folder must never be killed');
+  } finally { orphan.kill('SIGKILL'); stranger.kill('SIGKILL'); }
+});

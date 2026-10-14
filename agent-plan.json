@@ -1,0 +1,9 @@
+{
+  "name": "Remote agent",
+  "urls": ["https://example.com/"],
+  "devices": ["moto-g-power", "desktop-1350"],
+  "networks": ["slow-4g"],
+  "runs": 5,
+  "warmup": true,
+  "method": "simulate"
+}

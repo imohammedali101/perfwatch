@@ -1,0 +1,38 @@
+{
+  "captchaResult": "CAPTCHA_NOT_NEEDED",
+  "kind": "pagespeedonline#result",
+  "id": "https://a.test/",
+  "loadingExperience": {
+    "id": "https://a.test/",
+    "metrics": {
+      "CUMULATIVE_LAYOUT_SHIFT_SCORE": { "percentile": 5, "distributions": [{ "min": 0, "max": 10, "proportion": 0.91 }, { "min": 10, "max": 25, "proportion": 0.06 }, { "min": 25, "proportion": 0.03 }], "category": "FAST" },
+      "LARGEST_CONTENTFUL_PAINT_MS": { "percentile": 2400, "distributions": [{ "min": 0, "max": 2500, "proportion": 0.77 }, { "min": 2500, "max": 4000, "proportion": 0.15 }, { "min": 4000, "proportion": 0.08 }], "category": "FAST" },
+      "INTERACTION_TO_NEXT_PAINT": { "percentile": 190, "distributions": [{ "min": 0, "max": 200, "proportion": 0.76 }], "category": "FAST" }
+    },
+    "overall_category": "FAST"
+  },
+  "originLoadingExperience": {
+    "id": "https://a.test",
+    "metrics": { "INTERACTION_TO_NEXT_PAINT": { "percentile": 180, "distributions": [{ "min": 0, "max": 200, "proportion": 0.8 }], "category": "FAST" } }
+  },
+  "lighthouseResult": {
+    "lighthouseVersion": "13.0.0",
+    "requestedUrl": "https://a.test/",
+    "finalDisplayedUrl": "https://a.test/",
+    "fetchTime": "2026-10-01T10:00:00.000Z",
+    "environment": { "benchmarkIndex": 1180, "hostUserAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/141.0.0.0 Safari/537.36" },
+    "configSettings": { "formFactor": "mobile", "throttlingMethod": "simulate" },
+    "categories": { "performance": { "score": 0.72 } },
+    "audits": {
+      "first-contentful-paint": { "numericValue": 1800 },
+      "largest-contentful-paint": { "numericValue": 3100 },
+      "total-blocking-time": { "numericValue": 250 },
+      "cumulative-layout-shift": { "numericValue": 0.02 },
+      "speed-index": { "numericValue": 3500 },
+      "interactive": { "numericValue": 5200 },
+      "server-response-time": { "numericValue": 300 },
+      "total-byte-weight": { "numericValue": 2048000 },
+      "diagnostics": { "details": { "items": [{ "numRequests": 80 }] } }
+    }
+  }
+}

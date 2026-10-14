@@ -1,0 +1,211 @@
+import { METRICS, FIELD_METRICS } from './presets.js';
+
+export function quantile(sorted, q) {
+  if (!sorted.length) return null;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos), hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/** Median is the headline. P95 is only reported with at least 20 samples. */
+export function summarize(values, { higherBetter = false } = {}) {
+  const v = values.filter((x) => typeof x === 'number' && Number.isFinite(x));
+  const n = v.length;
+  if (!n) return { n: 0 };
+  const sorted = [...v].sort((a, b) => a - b);
+  const mean = v.reduce((a, b) => a + b, 0) / n;
+  const std = n > 1 ? Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : 0;
+  const median = quantile(sorted, 0.5);
+  const outliers = median > 0 ? v.filter((x) => (higherBetter ? x < median / 2 : x > median * 2)).length : 0;
+  return {
+    n, median, mean, min: sorted[0], max: sorted[n - 1], std,
+    cv: mean ? (std / Math.abs(mean)) * 100 : 0,
+    p95: n >= 20 ? quantile(sorted, 0.95) : null,
+    outliers,
+  };
+}
+
+export const median = (values) => quantile(values.filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((a, b) => a - b), 0.5);
+
+// Exact null distribution of U (no ties): count[u] = arrangements of n1 + n2 values giving U = u.
+const exactCache = new Map();
+function exactCounts(n1, n2) {
+  const key = `${n1},${n2}`;
+  if (exactCache.has(key)) return exactCache.get(key);
+  // f(i, j) = f(i - 1, j) shifted by j  +  f(i, j - 1)
+  let prev = Array.from({ length: n2 + 1 }, () => [1]); // i = 0: only U = 0
+  for (let i = 1; i <= n1; i++) {
+    const cur = [[1]]; // j = 0
+    for (let j = 1; j <= n2; j++) {
+      const a = prev[j], b = cur[j - 1], out = new Array(i * j + 1).fill(0);
+      a.forEach((c, u) => { out[u + j] += c; });
+      b.forEach((c, u) => { out[u] += c; });
+      cur.push(out);
+    }
+    prev = cur;
+  }
+  exactCache.set(key, prev[n2]);
+  return prev[n2];
+}
+
+/**
+ * Two-sided Mann–Whitney U test. Exact when there are no ties and both samples are small,
+ * otherwise the normal approximation with tie and continuity correction.
+ */
+export function mannWhitneyU(xs, ys) {
+  const a = xs.filter(Number.isFinite), b = ys.filter(Number.isFinite);
+  const n1 = a.length, n2 = b.length;
+  if (!n1 || !n2) return { u: null, p: null };
+  const all = [...a.map((v) => ({ v, g: 0 })), ...b.map((v) => ({ v, g: 1 }))].sort((p, q) => p.v - q.v);
+  const ranks = new Array(all.length);
+  let tieTerm = 0;
+  for (let i = 0; i < all.length;) {
+    let j = i;
+    while (j + 1 < all.length && all[j + 1].v === all[i].v) j++;
+    const t = j - i + 1;
+    if (t > 1) tieTerm += t ** 3 - t;
+    for (let k = i; k <= j; k++) ranks[k] = (i + j) / 2 + 1;
+    i = j + 1;
+  }
+  const r1 = all.reduce((s, x, i) => s + (x.g === 0 ? ranks[i] : 0), 0);
+  const u1 = r1 - (n1 * (n1 + 1)) / 2;
+  const u = Math.min(u1, n1 * n2 - u1);
+  if (!tieTerm && n1 <= 30 && n2 <= 30) {
+    const counts = exactCounts(n1, n2);
+    const total = counts.reduce((s, c) => s + c, 0);
+    let below = 0;
+    for (let k = 0; k <= Math.floor(u); k++) below += counts[k];
+    return { u, p: Math.min(1, (2 * below) / total) };
+  }
+  const n = n1 + n2;
+  const sigma = Math.sqrt(((n1 * n2) / 12) * (n + 1 - tieTerm / (n * (n - 1))));
+  if (!sigma) return { u, p: 1 };
+  const z = (Math.abs(u1 - (n1 * n2) / 2) - 0.5) / sigma;
+  return { u, p: Math.min(1, 2 * (1 - normalCdf(Math.max(0, z)))) };
+}
+
+function normalCdf(z) {
+  // Abramowitz & Stegun 7.1.26 (error < 1.5e-7)
+  const t = 1 / (1 + 0.3275911 * (z / Math.SQRT2));
+  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z * z) / 2);
+  return 0.5 * (1 + erf);
+}
+
+/**
+ * Decides whether a metric moved between two sets of samples.
+ * A change must be larger than the metric's minimum meaningful change (or 5% of the baseline, whichever
+ * is bigger) AND, with enough samples, statistically significant (Mann–Whitney, p < 0.05).
+ * With too few samples the direction is still reported, marked low confidence.
+ */
+export function assessChange(def, aSamples, bSamples, minSamples = 5) {
+  const a = median(aSamples), b = median(bSamples);
+  if (a == null || b == null) return null;
+  const diff = b - a;
+  const threshold = Math.max(def.mde ?? 0, 0.05 * Math.abs(a));
+  const changePct = a === 0 ? null : (diff / Math.abs(a)) * 100;
+  const base = { a, b, diff, changePct, threshold, p: null, confident: false };
+  if (Math.abs(diff) <= threshold) return { ...base, assessment: 'Within noise', confident: true };
+  const dir = (def.higherBetter ? diff > 0 : diff < 0) ? 'Better' : 'Worse';
+  const na = aSamples.filter(Number.isFinite).length, nb = bSamples.filter(Number.isFinite).length;
+  if (na < minSamples || nb < minSamples) return { ...base, assessment: `${dir} (low confidence)` };
+  const { p } = mannWhitneyU(aSamples, bSamples);
+  if (p >= 0.05) return { ...base, p, assessment: 'Within noise', confident: true };
+  return { ...base, p, assessment: dir, confident: true };
+}
+
+export function rate(def, value) {
+  if (!def || def.good == null || value == null) return null;
+  if (def.higherBetter) return value >= def.good ? 'good' : value < def.poor ? 'poor' : 'ni';
+  return value <= def.good ? 'good' : value > def.poor ? 'poor' : 'ni';
+}
+export const ratingLabel = { good: 'Good', ni: 'Needs improvement', poor: 'Poor' };
+
+export function groupKey(m) { return [m.tool, m.url, m.device, m.network, m.region].join('|'); }
+
+/** Builds per-group lab statistics and data-quality flags from raw measurement rows. */
+export function labGroups(rows, settings = {}) {
+  const cvLimit = settings.unstableCvPct ?? 10;
+  const groups = new Map();
+  for (const r of rows) {
+    if (r.tool !== 'lighthouse' && r.tool !== 'psi') continue;
+    if (r.warmup) continue;
+    const k = groupKey(r);
+    if (!groups.has(k)) groups.set(k, { key: k, tool: r.tool, url: r.url, device: r.device, network: r.network, region: r.region, ok: [], failed: [], batches: new Set() });
+    const g = groups.get(k);
+    g.batches.add(r.batch_id);
+    (r.ok ? g.ok : g.failed).push(r);
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    const metrics = {};
+    for (const [id, def] of Object.entries(METRICS)) {
+      const st = summarize(g.ok.map((r) => r.metrics?.[id]), def);
+      metrics[id] = { ...st, rating: rate(def, st.median) };
+    }
+    const bench = g.ok.map((r) => r.env?.benchmarkIndex).filter((x) => typeof x === 'number');
+    const versions = [...new Set(g.ok.map((r) => r.env?.lighthouseVersion).filter(Boolean))];
+    const attempts = g.ok.length + g.failed.length;
+    const flags = [];
+    if (g.ok.length < 3) flags.push({ level: 'bad', text: `Only ${g.ok.length} successful run${g.ok.length === 1 ? '' : 's'} (low confidence)` });
+    if (attempts && g.failed.length / attempts > 0.2) flags.push({ level: 'bad', text: `${g.failed.length} of ${attempts} attempts failed` });
+    else if (g.failed.length) flags.push({ level: 'warn', text: `${g.failed.length} of ${attempts} attempts failed and were retried or excluded` });
+    if (metrics.lcp.n >= 3 && metrics.lcp.cv > cvLimit) flags.push({ level: 'bad', text: `Unstable: LCP varies ${metrics.lcp.cv.toFixed(1)}% between runs (limit ${cvLimit}%)` });
+    if (metrics.score.n >= 3 && metrics.score.cv > cvLimit) flags.push({ level: 'warn', text: `Score varies ${metrics.score.cv.toFixed(1)}% between runs` });
+    if (versions.length > 1) flags.push({ level: 'warn', text: `Mixed Lighthouse versions (${versions.join(', ')}); results are not strictly comparable` });
+    const benchMed = median(bench);
+    const slowRuns = benchMed > 0 ? bench.filter((x) => Math.abs(x - benchMed) / benchMed > 0.2).length : 0;
+    if (slowRuns) flags.push({ level: 'warn', text: `${slowRuns} run${slowRuns === 1 ? '' : 's'} with test machine speed more than 20% from the median (busy host)` });
+    const chromes = [...new Set(g.ok.map((r) => r.env?.chromeVersion?.split('.')[0]).filter(Boolean))];
+    if (chromes.length > 1) flags.push({ level: 'warn', text: `Mixed Chrome versions (${chromes.join(', ')}); results are not strictly comparable` });
+    const outliers = (metrics.lcp.outliers || 0) + (metrics.tbt.outliers || 0);
+    if (outliers) flags.push({ level: 'warn', text: `${outliers} outlier value${outliers === 1 ? '' : 's'} kept in the data (more than 2× the median)` });
+    out.push({
+      key: g.key, tool: g.tool, url: g.url, device: g.device, network: g.network, region: g.region,
+      n: g.ok.length, failed: g.failed.length, attempts, batches: g.batches.size,
+      metrics, versions, benchmark: summarize(bench), flags,
+      reliable: !flags.some((f) => f.level === 'bad'),
+    });
+  }
+  return out.sort((a, b) => a.key.localeCompare(b.key));
+}
+
+/** Latest field record per URL + form factor (field data is never averaged). */
+export function fieldRecords(rows) {
+  const latest = new Map();
+  for (const r of rows) {
+    if (r.tool !== 'crux' || !r.ok || !r.metrics?.field) continue;
+    const k = `${r.url}|${r.device}`;
+    const prev = latest.get(k);
+    if (!prev || r.created_at > prev.created_at) latest.set(k, r);
+  }
+  return [...latest.values()].map((r) => {
+    const field = {};
+    for (const [id, def] of Object.entries(FIELD_METRICS)) {
+      const f = r.metrics.field[id];
+      if (f) field[id] = { ...f, rating: rate(def, f.p75) };
+    }
+    return { url: r.url, formFactor: r.device, level: r.metrics.level, period: r.metrics.period, fetchedAt: r.metrics.fetchedAt || r.created_at, field };
+  });
+}
+
+export function verdict(groups) {
+  if (!groups.length) return { label: 'No data', tone: 'muted', reason: 'No successful lab runs in this scope.' };
+  if (groups.some((g) => !g.reliable)) return { label: 'Unreliable', tone: 'bad', reason: 'At least one test has too few runs, too many failures, or too much variation to trust.' };
+  const weak = groups.filter((g) => ['lcp', 'tbt', 'cls'].some((m) => g.metrics[m].rating && g.metrics[m].rating !== 'good'));
+  if (weak.length) return { label: 'Needs attention', tone: 'warn', reason: `${weak.length} of ${groups.length} tests have a Core Web Vital outside the good range.` };
+  return { label: 'Good', tone: 'ok', reason: 'All Core Web Vitals are in the good range and the data is stable.' };
+}
+
+// ---------- formatting ----------
+export function fmt(metricId, value, field = false) {
+  if (value == null || Number.isNaN(value)) return '–';
+  const def = (field ? FIELD_METRICS : METRICS)[metricId] || {};
+  switch (def.unit) {
+    case 's': return `${(value / 1000).toFixed(2)} s`;
+    case 'ms': return `${Math.round(value)} ms`;
+    case 'KB': return value >= 1024 ? `${(value / 1024).toFixed(2)} MB` : `${Math.round(value)} KB`;
+    case 'pts': return `${Math.round(value)}`;
+    default: return metricId === 'cls' ? value.toFixed(3) : String(Math.round(value * 100) / 100);
+  }
+}
+export const pct = (x, d = 1) => (x == null ? '–' : `${(x * 100).toFixed(d)}%`);

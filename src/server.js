@@ -1,0 +1,384 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { all, get, run, tx, now, parse, log, getSettings, saveSettings, getMeta, usage, errorStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
+import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS } from './presets.js';
+import { normalizePlan, normalizeSchedule, describeSchedule, INTERVALS, validTimezone } from './plans.js';
+import { normalizeProfile, buildPlan } from './tools/k6.js';
+import { queuePlan, queueLoad, cancelBatch, runnerState, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
+import { startScheduler, nextRun } from './scheduler.js';
+import { buildReport, buildCsv, buildCompareReport, csvFromMeasurements } from './reports.js';
+import { labGroups, fieldRecords, summarize, verdict } from './stats.js';
+import { startMaintenance, backupNow, storageInfo, importBundle } from './maintenance.js';
+import { isAlive, safeRmSync } from './util.js';
+
+const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 8787);
+const EXTRA_HOSTNAMES = (process.env.PERFWATCH_ALLOWED_HOSTNAMES || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+
+// ---------- single instance lock ----------
+const LOCK = path.join(DATA_DIR, 'perfwatch.lock');
+try {
+  const other = Number(fs.readFileSync(LOCK, 'utf8'));
+  if (other && other !== process.pid && isAlive(other)) {
+    console.error(`PerfWatch is already running (process ${other}) on this data folder. Stop it first.`);
+    process.exit(1);
+  }
+} catch { /* no lock */ }
+fs.writeFileSync(LOCK, String(process.pid));
+const releaseLock = () => { try { if (fs.readFileSync(LOCK, 'utf8') === String(process.pid)) fs.rmSync(LOCK); } catch { /* ignore */ } };
+process.on('exit', releaseLock);
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { log(null, 'info', 'Shutting down'); process.exit(0); });
+// Last line of defence for a long-running service: log unexpected errors and keep running.
+process.on('uncaughtException', (e) => log(null, 'error', `Unexpected error, PerfWatch kept running: ${e?.stack || e}`));
+process.on('unhandledRejection', (e) => log(null, 'error', `Unexpected async error, PerfWatch kept running: ${e?.stack || e}`));
+
+// ---------- access token ----------
+const TOKEN_FILE = path.join(DATA_DIR, 'access-token');
+if (!fs.existsSync(TOKEN_FILE)) fs.writeFileSync(TOKEN_FILE, crypto.randomBytes(24).toString('hex'), { mode: 0o600 });
+const TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+const tokenOk = (t) => { if (!t) return false; const a = Buffer.from(String(t)), b = Buffer.from(TOKEN); return a.length === b.length && crypto.timingSafeEqual(a, b); };
+const cookieToken = (req) => (req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).find(([k]) => k === 'pw_token')?.[1];
+
+// ---------- helpers ----------
+class HttpError extends Error { constructor(status, msg, details) { super(msg); this.status = status; this.details = details; } }
+const bad = (msg, details) => new HttpError(400, msg, details);
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+};
+function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
+  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', ...SEC_HEADERS, ...extra });
+  res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
+}
+function readBody(req, limit = 25 * 1048576) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new HttpError(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { if (!chunks.length) return resolve({}); try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { reject(bad('Body is not valid JSON')); } });
+    req.on('error', reject);
+  });
+}
+const int = (v) => { const n = Number(v); if (!Number.isInteger(n) || n < 1) throw bad('Invalid id'); return n; };
+
+function planOut(p) {
+  const config = parse(p.config), schedule = parse(p.schedule);
+  const est = normalizePlan(config, getSettings());
+  return { id: p.id, name: p.name, enabled: !!p.enabled, config, schedule, scheduleText: describeSchedule(schedule),
+    nextRun: p.enabled ? nextRun(p.id, schedule) : null, totalRuns: est.totalRuns, estMin: est.estMin, upTo: est.upTo, created_at: p.created_at, updated_at: p.updated_at };
+}
+function profileOut(p) {
+  const profile = parse(p.config);
+  const { errors, plan } = buildPlan(normalizeProfile(profile), getSettings());
+  return { id: p.id, name: p.name, profile, errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps } };
+}
+function batchSummary(b) {
+  const st = all('SELECT tool, status, runs_total, runs_done, runs_failed FROM steps WHERE batch_id = ?', b.id);
+  const runs = st.filter((x) => x.tool === 'lighthouse');
+  return {
+    id: b.id, name: b.name, kind: b.kind, trigger: b.trigger, status: b.status, error: b.error, plan_id: b.plan_id, profile_id: b.profile_id,
+    created_at: b.created_at, started_at: b.started_at, finished_at: b.finished_at, source: b.source,
+    steps: { total: st.length, done: st.filter((x) => x.status === 'done').length, problems: st.filter((x) => ['failed', 'skipped', 'interrupted', 'cancelled'].includes(x.status)).length },
+    runs: { ok: runs.reduce((a, x) => a + (x.runs_done || 0), 0), failed: runs.reduce((a, x) => a + (x.runs_failed || 0), 0) },
+    phases: all('SELECT p.id, p.name FROM phases p JOIN phase_batches pb ON pb.phase_id = p.id WHERE pb.batch_id = ?', b.id),
+  };
+}
+
+function settingsOut() {
+  const s = getSettings();
+  const { googleApiKey, ...rest } = s;
+  return { ...rest, googleApiKeySet: !!googleApiKey, googleApiKeyFromEnv: !!process.env.GOOGLE_API_KEY, usageToday: { psi: usage('psi'), crux: usage('crux') }, localConfigPath: LOCAL_CONFIG_PATH };
+}
+
+function cleanSettings(body) {
+  const out = {};
+  const numKeys = { psiDailyBudget: [0, 25000], cruxDailyBudget: [0, 100000], cruxCacheHours: [1, 168], lighthouseTimeoutSec: [30, 600], k6MaxVUs: [1, 100000],
+    k6MaxDurationMin: [1, 1440], k6MaxRps: [1, 1000000], retentionDays: [7, 3650], logRetentionDays: [1, 365], backupKeep: [1, 60], minFreeDiskMB: [50, 100000], unstableCvPct: [1, 100] };
+  for (const [k, [lo, hi]] of Object.entries(numKeys)) {
+    if (body[k] === undefined) continue;
+    const n = Number(body[k]);
+    if (!Number.isFinite(n) || n < lo || n > hi) throw bad(`${k} must be between ${lo} and ${hi}`);
+    out[k] = n;
+  }
+  // Settings that start programs on this machine are file-only (see db.js LOCAL_KEYS).
+  const locked = LOCAL_KEYS.filter((k) => body[k] !== undefined && JSON.stringify(body[k]) !== JSON.stringify(getSettings()[k]));
+  if (locked.length) throw bad(`${locked.join(', ')} can only be changed in ${LOCAL_CONFIG_PATH}, not from the browser.`);
+  if (body.defaultTimezone !== undefined) { if (!validTimezone(body.defaultTimezone)) throw bad('Unknown timezone'); out.defaultTimezone = body.defaultTimezone; }
+  if (body.paused !== undefined) out.paused = !!body.paused;
+  if (body.googleApiKey) out.googleApiKey = String(body.googleApiKey).trim();
+  if (body.clearGoogleApiKey) out.googleApiKey = '';
+  return out;
+}
+
+function results(q) {
+  const days = Math.min(3650, Math.max(1, Number(q.days) || 30));
+  const since = new Date(Date.now() - days * 86400e3).toISOString();
+  const tool = q.tool === 'psi' ? 'psi' : 'lighthouse';
+  const where = ['m.created_at >= ?', 'm.tool = ?'], args = [since, tool];
+  for (const k of ['url', 'device', 'network', 'region']) if (q[k]) { where.push(`m.${k} = ?`); args.push(q[k]); }
+  if (q.plan) { where.push('b.plan_id = ?'); args.push(Number(q.plan)); }
+  const rows = all(`SELECT m.*, b.created_at AS batch_at FROM measurements m JOIN batches b ON b.id = m.batch_id WHERE ${where.join(' AND ')} ORDER BY m.id`, ...args)
+    .map((r) => ({ ...r, metrics: parse(r.metrics, {}) || {}, env: parse(r.env, {}) || {} }));
+  const s = getSettings();
+  const groups = labGroups(rows, s);
+  const trend = {};
+  const byBatch = new Map();
+  for (const r of rows) {
+    if (r.warmup || !r.ok) continue;
+    const k = [r.tool, r.url, r.device, r.network, r.region].join('|');
+    const bk = `${k}#${r.batch_id}`;
+    if (!byBatch.has(bk)) byBatch.set(bk, { key: k, batchId: r.batch_id, at: r.batch_at, rows: [] });
+    byBatch.get(bk).rows.push(r);
+  }
+  for (const x of byBatch.values()) {
+    const point = { batchId: x.batchId, at: x.at, metrics: {} };
+    for (const id of CORE_METRICS) { const st = summarize(x.rows.map((r) => r.metrics[id])); point.metrics[id] = { median: st.median, min: st.min, max: st.max, n: st.n }; }
+    (trend[x.key] ||= []).push(point);
+  }
+  const opts = all(`SELECT DISTINCT url, device, network, region FROM measurements WHERE tool = ? AND created_at >= ?`, tool, since);
+  const fieldRows = all("SELECT * FROM measurements WHERE tool = 'crux' AND ok = 1 AND created_at >= ? ORDER BY id DESC LIMIT 200", since).map((r) => ({ ...r, metrics: parse(r.metrics, {}) }));
+  return {
+    groups, trend, field: fieldRecords(fieldRows), verdict: verdict(groups),
+    options: { urls: [...new Set(opts.map((o) => o.url))], devices: [...new Set(opts.map((o) => o.device))], networks: [...new Set(opts.map((o) => o.network))], regions: [...new Set(opts.map((o) => o.region))] },
+  };
+}
+
+function status() {
+  const st = runnerState();
+  const hb = getMeta('heartbeat');
+  const running = get("SELECT * FROM batches WHERE status = 'running' ORDER BY id LIMIT 1");
+  let current = null;
+  if (running) {
+    current = {
+      ...batchSummary(running), progress: parse(running.progress), cancelRequested: false,
+      stepList: all('SELECT id, seq, tool, label, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at FROM steps WHERE batch_id = ? ORDER BY seq', running.id),
+      logs: all('SELECT ts, level, msg FROM logs WHERE batch_id = ? ORDER BY id DESC LIMIT 14', running.id).reverse(),
+      attempts: all("SELECT step_id, run_index, warmup, ok FROM measurements WHERE batch_id = ? AND tool = 'lighthouse' ORDER BY id", running.id),
+    };
+  }
+  const plans = all('SELECT * FROM plans WHERE enabled = 1');
+  const nextRuns = plans.map((p) => ({ planId: p.id, name: p.name, at: nextRun(p.id, parse(p.schedule)) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
+  return {
+    now: now(), lighthouse: LH_VERSION, paused: getSettings().paused, timezone: getSettings().defaultTimezone, errors: errorStats(),
+    runner: { busy: st.busy, heartbeatAgeSec: hb ? Math.round((Date.now() - Date.parse(hb)) / 1000) : null },
+    current,
+    queue: all("SELECT id, name, kind, trigger, created_at FROM batches WHERE status = 'queued' ORDER BY id"),
+    nextRuns,
+    recent: all("SELECT * FROM batches WHERE status NOT IN ('queued', 'running') ORDER BY id DESC LIMIT 12").map(batchSummary),
+  };
+}
+
+// ---------- routes ----------
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler });
+
+route('GET', '/api/status', () => status());
+route('GET', '/api/presets', () => ({
+  devices: DEVICES, networks: NETWORKS, metrics: METRICS, fieldMetrics: FIELD_METRICS, k6Types: K6_TYPES, intervals: INTERVALS, coreMetrics: CORE_METRICS,
+  timezones: Intl.supportedValuesOf('timeZone'), defaults: DEFAULT_SETTINGS,
+}));
+route('POST', '/api/scheduler', async ({ body }) => { saveSettings({ paused: !!body.paused }); log(null, 'info', body.paused ? 'Scheduling paused' : 'Scheduling resumed'); return { paused: !!body.paused }; });
+
+route('GET', '/api/settings', () => ({ settings: settingsOut(), storage: storageInfo() }));
+route('PUT', '/api/settings', ({ body }) => { saveSettings(cleanSettings(body)); return { settings: settingsOut() }; });
+route('POST', '/api/backup', () => ({ file: backupNow(), storage: storageInfo() }));
+
+route('GET', '/api/plans', () => all('SELECT * FROM plans ORDER BY id').map(planOut));
+const savePlan = (body, id) => {
+  const s = getSettings();
+  const name = String(body.name || '').trim().slice(0, 80);
+  if (!name) throw bad('Give the plan a name.');
+  const p = normalizePlan(body.config || {}, s);
+  const sc = normalizeSchedule(body.schedule || {}, s);
+  const errors = [...p.errors, ...sc.errors];
+  if (p.config.k6ProfileId && !get('SELECT 1 FROM k6_profiles WHERE id = ?', p.config.k6ProfileId)) errors.push('The selected load test profile no longer exists.');
+  if (errors.length) throw bad(errors[0], errors);
+  if (id) run('UPDATE plans SET name = ?, config = ?, schedule = ?, enabled = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), id);
+  else id = Number(run('INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), now()).lastInsertRowid);
+  return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id)), warnings: p.warnings };
+};
+route('POST', '/api/plans/validate', ({ body }) => { const s = getSettings(); const p = normalizePlan(body.config || {}, s); const sc = normalizeSchedule(body.schedule || {}, s); return { errors: [...p.errors, ...sc.errors], warnings: p.warnings, totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) }; });
+route('POST', '/api/plans', ({ body }) => savePlan(body));
+route('PUT', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); return savePlan(body, id); });
+route('PATCH', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); run('UPDATE plans SET enabled = ?, updated_at = ? WHERE id = ?', body.enabled ? 1 : 0, now(), id); return planOut(get('SELECT * FROM plans WHERE id = ?', id)); });
+route('DELETE', '/api/plans/:id', ({ params }) => { run('DELETE FROM plans WHERE id = ?', int(params.id)); return { ok: true }; });
+route('POST', '/api/plans/:id/run', ({ params }) => ({ batchId: queuePlan(int(params.id), 'manual') }));
+
+route('GET', '/api/k6profiles', () => all('SELECT * FROM k6_profiles ORDER BY id').map(profileOut));
+const saveProfile = (body, id) => {
+  const name = String(body.name || '').trim().slice(0, 80);
+  if (!name) throw bad('Give the load test a name.');
+  const profile = normalizeProfile(body.profile || {});
+  const { errors } = buildPlan(profile, getSettings());
+  if (errors.length) throw bad(errors[0], errors);
+  if (id) run('UPDATE k6_profiles SET name = ?, config = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(profile), now(), id);
+  else id = Number(run('INSERT INTO k6_profiles(name, config, created_at, updated_at) VALUES (?, ?, ?, ?)', name, JSON.stringify(profile), now(), now()).lastInsertRowid);
+  return profileOut(get('SELECT * FROM k6_profiles WHERE id = ?', id));
+};
+route('POST', '/api/k6profiles/validate', ({ body }) => { const { errors, plan } = buildPlan(normalizeProfile(body.profile || {}), getSettings()); return { errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps } }; });
+route('POST', '/api/k6profiles', ({ body }) => saveProfile(body));
+route('PUT', '/api/k6profiles/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM k6_profiles WHERE id = ?', id)) throw new HttpError(404, 'Load test profile not found'); return saveProfile(body, id); });
+route('DELETE', '/api/k6profiles/:id', ({ params }) => {
+  const id = int(params.id);
+  const used = all('SELECT name, config FROM plans').filter((p) => parse(p.config)?.k6ProfileId === id);
+  if (used.length) throw bad(`Used by plan "${used[0].name}". Remove it from the plan first.`);
+  run('DELETE FROM k6_profiles WHERE id = ?', id); return { ok: true };
+});
+route('POST', '/api/k6profiles/:id/run', ({ params }) => ({ batchId: queueLoad(int(params.id), 'manual') }));
+
+route('GET', '/api/batches', ({ query }) => {
+  const where = [], args = [];
+  if (query.status) { where.push('status = ?'); args.push(query.status); }
+  if (query.kind) { where.push('kind = ?'); args.push(query.kind); }
+  if (query.plan) { where.push('plan_id = ?'); args.push(Number(query.plan)); }
+  const limit = Math.min(500, Math.max(1, Math.trunc(Number(query.limit)) || 100));
+  return all(`SELECT * FROM batches ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ${limit}`, ...args).map(batchSummary);
+});
+route('GET', '/api/batches/:id', ({ params }) => {
+  const id = int(params.id);
+  const b = get('SELECT * FROM batches WHERE id = ?', id);
+  if (!b) throw new HttpError(404, 'Batch not found');
+  const finished = !['queued', 'running'].includes(b.status);
+  return {
+    batch: { ...batchSummary(b), config: parse(b.config), env: parse(b.env), progress: parse(b.progress) },
+    stepList: all('SELECT * FROM steps WHERE batch_id = ? ORDER BY seq', id),
+    logs: all('SELECT ts, level, msg FROM logs WHERE batch_id = ? ORDER BY id DESC LIMIT 300', id).reverse(),
+    attempts: b.status === 'running' ? all("SELECT step_id, run_index, warmup, ok FROM measurements WHERE batch_id = ? AND tool = 'lighthouse' ORDER BY id", id) : [],
+    report: finished ? buildReport('batch', id) : null,
+  };
+});
+route('POST', '/api/batches/:id/cancel', ({ params }) => { const r = cancelBatch(int(params.id)); if (!r.ok) throw bad(r.error); return r; });
+route('DELETE', '/api/batches/:id', ({ params }) => {
+  const id = int(params.id);
+  const b = get('SELECT status FROM batches WHERE id = ?', id);
+  if (!b) throw new HttpError(404, 'Batch not found');
+  if (['running', 'queued'].includes(b.status)) throw bad('Stop or cancel this batch before deleting it.');
+  run('DELETE FROM batches WHERE id = ?', id);
+  safeRmSync(path.join(DATA_DIR, 'artifacts', String(id)));
+  log(null, 'warn', `Batch #${id} deleted by user`);
+  return { ok: true };
+});
+
+route('GET', '/api/results', ({ query }) => results(query));
+
+route('GET', '/api/phases', () => all('SELECT * FROM phases ORDER BY id').map((p) => {
+  const b = all('SELECT b.id, b.created_at FROM batches b JOIN phase_batches pb ON pb.batch_id = b.id WHERE pb.phase_id = ? ORDER BY b.created_at', p.id);
+  return { ...p, batchIds: b.map((x) => x.id), from: b[0]?.created_at ?? null, to: b[b.length - 1]?.created_at ?? null };
+}));
+const savePhase = (body, id) => {
+  const name = String(body.name || '').trim().slice(0, 80);
+  if (!name) throw bad('Give the phase a name.');
+  const ids = [...new Set((body.batchIds || []).map(Number).filter((x) => Number.isInteger(x) && x > 0))];
+  return tx(() => {
+    if (id) run('UPDATE phases SET name = ?, description = ? WHERE id = ?', name, String(body.description || '').slice(0, 500), id);
+    else id = Number(run('INSERT INTO phases(name, description, created_at) VALUES (?, ?, ?)', name, String(body.description || '').slice(0, 500), now()).lastInsertRowid);
+    run('DELETE FROM phase_batches WHERE phase_id = ?', id);
+    for (const b of ids) if (get('SELECT 1 FROM batches WHERE id = ?', b)) run('INSERT INTO phase_batches(phase_id, batch_id) VALUES (?, ?)', id, b);
+    return { id };
+  });
+};
+route('POST', '/api/phases', ({ body }) => savePhase(body));
+route('PUT', '/api/phases/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM phases WHERE id = ?', id)) throw new HttpError(404, 'Phase not found'); return savePhase(body, id); });
+route('POST', '/api/phases/:id/add', ({ params, body }) => {
+  const id = int(params.id), batchId = int(body.batchId);
+  if (!get('SELECT 1 FROM phases WHERE id = ?', id)) throw new HttpError(404, 'Phase not found');
+  if (!get('SELECT 1 FROM batches WHERE id = ?', batchId)) throw new HttpError(404, 'Batch not found');
+  run('INSERT OR IGNORE INTO phase_batches(phase_id, batch_id) VALUES (?, ?)', id, batchId); return { ok: true };
+});
+route('DELETE', '/api/phases/:id', ({ params }) => { run('DELETE FROM phases WHERE id = ?', int(params.id)); return { ok: true }; });
+
+route('GET', '/api/reports/:scope/:id', ({ params, query, res }) => {
+  const scope = params.scope;
+  if (!['batch', 'phase', 'overall', 'compare'].includes(scope)) throw bad('Unknown report scope');
+  const id = ['overall', 'compare'].includes(scope) ? null : int(params.id);
+  const format = query.format || 'md';
+  const base = `perfwatch-${scope}${id ? `-${id}` : ''}-${new Date().toISOString().slice(0, 10)}`;
+  const dl = (ext) => (query.download ? { 'Content-Disposition': `attachment; filename="${base}.${ext}"` } : {});
+  let rep;
+  if (scope === 'compare') {
+    try { rep = buildCompareReport(query); } catch (e) { throw bad(e.message); }
+    if (format === 'csv') return send(res, 200, csvFromMeasurements(rep.measurements), 'text/csv; charset=utf-8', dl('csv'));
+  } else {
+    if (format === 'csv') return send(res, 200, buildCsv(scope, id, query), 'text/csv; charset=utf-8', dl('csv'));
+    rep = buildReport(scope, id, query);
+  }
+  if (format === 'json') return send(res, 200, JSON.stringify(rep.json, null, 2), 'application/json; charset=utf-8', dl('json'));
+  if (query.download) return send(res, 200, rep.markdown, 'text/markdown; charset=utf-8', dl('md'));
+  return { markdown: rep.markdown, verdict: rep.verdict, reportId: rep.reportId };
+});
+route('POST', '/api/import', ({ body }) => { try { return importBundle(body); } catch (e) { throw bad(e.message); } });
+
+// Resource use over time, for long-running (soak) checks. Authenticated, unlike /api/health.
+route('GET', '/api/diagnostics', () => {
+  const dirSize = (d) => { let n = 0; try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); try { n += e.isDirectory() ? dirSize(p) : fs.statSync(p).size; } catch { /* vanished */ } } } catch { /* none */ } return n; };
+  const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+  return {
+    at: now(), uptimeSec: Math.round(process.uptime()), memory: process.memoryUsage(), activeResources: process.getActiveResourcesInfo().length,
+    tmpBytes: dirSize(DIRS.tmp), tmpEntries: fs.readdirSync(DIRS.tmp).length, dbBytes: size(DB_PATH) + size(`${DB_PATH}-wal`), ...errorStats(),
+  };
+});
+
+// ---------- static files ----------
+const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
+function serveStatic(res, file) {
+  const p = path.join(PUBLIC, file);
+  if (!p.startsWith(PUBLIC) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) return send(res, 404, 'Not found', 'text/plain');
+  res.writeHead(200, { 'Content-Type': TYPES[path.extname(p)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...SEC_HEADERS });
+  fs.createReadStream(p).pipe(res);
+}
+
+// ---------- request handling ----------
+const server = http.createServer(async (req, res) => {
+  try {
+    const hostname = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+    if (!['localhost', '127.0.0.1', '::1', ...EXTRA_HOSTNAMES].includes(hostname)) return send(res, 421, 'Unknown host. Add it to PERFWATCH_ALLOWED_HOSTNAMES to allow it.', 'text/plain');
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
+    if (p === '/api/health') return send(res, 200, { ok: true, ...errorStats() });
+    if (p.startsWith('/assets/')) return serveStatic(res, p.slice(1));
+    if (p === '/login') return serveStatic(res, 'login.html');
+    if (p === '/api/login' && req.method === 'POST') {
+      const body = await readBody(req, 4096);
+      if (!tokenOk(body.token)) { await new Promise((r) => setTimeout(r, 600)); return send(res, 401, { error: 'That access token is not correct.' }); }
+      return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': `pw_token=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000` });
+    }
+    const authed = tokenOk(cookieToken(req)) || tokenOk((req.headers.authorization || '').replace(/^Bearer /, ''));
+    if (!authed) {
+      if (p.startsWith('/api/')) return send(res, 401, { error: 'Sign in required' });
+      if (url.searchParams.get('token') && tokenOk(url.searchParams.get('token'))) {
+        res.writeHead(302, { Location: '/', 'Set-Cookie': `pw_token=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000` });
+        return res.end();
+      }
+      res.writeHead(302, { Location: '/login' }); return res.end();
+    }
+    if (p === '/api/logout' && req.method === 'POST') return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': 'pw_token=; Path=/; Max-Age=0' });
+    if (!p.startsWith('/api/')) return serveStatic(res, 'index.html');
+    if (req.method !== 'GET' && req.headers['x-perfwatch'] !== '1') return send(res, 403, { error: 'Missing request header' });
+
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = p.match(r.re);
+      if (!m) continue;
+      const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readBody(req) : {};
+      const out = await r.handler({ params: m.groups || {}, query: Object.fromEntries(url.searchParams), body, req, res });
+      if (out !== undefined && !res.headersSent) send(res, 200, out);
+      return;
+    }
+    send(res, 404, { error: 'Not found' });
+  } catch (e) {
+    if (!(e instanceof HttpError)) log(null, 'error', `${req.method} ${req.url}: ${e.stack || e.message}`);
+    if (!res.headersSent) send(res, e.status || 500, { error: e.status ? e.message : `Unexpected error: ${e.message}`, details: e.details });
+  }
+});
+
+recoverOnStartup();
+startRunner();
+startScheduler();
+startMaintenance();
+server.listen(PORT, HOST, () => {
+  const shown = HOST === '0.0.0.0' ? 'localhost' : HOST;
+  console.log(`\nPerfWatch is running.\n  Open:  http://${shown}:${PORT}/?token=${TOKEN}\n  Data:  ${DATA_DIR}\n  Lighthouse ${LH_VERSION}\n`);
+});

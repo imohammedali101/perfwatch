@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in to PerfWatch</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="login">
+    <form class="panel" id="login">
+      <h1>PerfWatch</h1>
+      <p class="muted">Enter the access token printed in the terminal when PerfWatch started. It is also saved in <code>data/access-token</code>.</p>
+      <div class="field">
+        <label for="token">Access token</label>
+        <input type="password" id="token" autocomplete="current-password" required>
+      </div>
+      <p id="err" class="notice bad" hidden></p>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+  </div>
+  <script src="/assets/login.js"></script>
+</body>
+</html>
