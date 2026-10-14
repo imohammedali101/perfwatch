@@ -12,7 +12,8 @@
     "test": "node --disable-warning=ExperimentalWarning --test \"test/unit/*.test.js\" \"test/integration/*.test.js\"",
     "test:e2e": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 \"test/e2e/*.test.js\"",
     "test:perf": "node --disable-warning=ExperimentalWarning --test \"test/perf/*.test.js\"",
-    "validate:accuracy": "node --disable-warning=ExperimentalWarning scripts/validate-accuracy.js"
+    "validate:accuracy": "node --disable-warning=ExperimentalWarning scripts/validate-accuracy.js",
+    "soak": "node --disable-warning=ExperimentalWarning scripts/soak.js"
   },
   "dependencies": {
     "chrome-launcher": "1.2.1",

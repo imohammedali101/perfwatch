@@ -211,7 +211,7 @@ async function boot() {
   $('#signout').addEventListener('click', async () => { await api('POST', '/api/logout', {}); location.href = '/login'; });
   const side = async () => {
     const st = await api('GET', '/api/status');
-    const stalled = st.runner.busy && st.runner.heartbeatAgeSec > 30;
+    const stalled = st.runner.stalledSec > 0;
     $('#side-status').textContent = stalled ? 'Runner not responding' : st.current ? `Running batch #${st.current.id}` : st.paused ? 'Scheduling paused' : 'Idle';
     const errs = st.errors?.errors24h || 0;
     const badge = $('#side-errors');
@@ -260,14 +260,14 @@ function liveHtml(c, opts = {}) {
     now = `<p class="live-now"><b>${esc(cur.label)}</b><br><span class="muted">${dur(k.elapsedSec)} of about ${dur(k.plannedSec)}, ${k.vus} virtual users active, ${k.iterations.toLocaleString()} journeys completed</span></p>
       <div class="meter" role="progressbar" aria-valuenow="${Math.round(share)}" aria-valuemin="0" aria-valuemax="100"><div style="width:${share.toFixed(1)}%"></div></div>`;
   } else if (p.label) now = `<p class="live-now"><b>${esc(p.label)}</b></p>`;
-  const stalled = opts.heartbeatAgeSec > 30;
+  const stalled = opts.stalledSec > 0;
   return `<section class="panel live" aria-live="polite">
     <div class="live-title">
       <div><h2>${c.kind === 'load' ? 'Load test' : 'Batch'} #${c.id}: ${esc(c.name || '')}</h2>
         <p class="muted small">Started ${fmtDate(c.started_at)} (${esc(c.trigger)}), running for ${dur(between(c.started_at))}. Step ${Math.min(finished + 1, counted.length)} of ${counted.length}.</p></div>
       <div class="row">${pill('running')}<button class="danger" data-act="stop" data-id="${c.id}">Stop batch</button></div>
     </div>
-    ${stalled ? '<div class="notice bad">The runner has not reported for over 30 seconds. If this lasts, restart PerfWatch; the batch will be marked as interrupted and nothing collected so far is lost.</div>' : ''}
+    ${stalled ? `<div class="notice bad">This batch has made no progress for ${dur(opts.stalledSec)} longer than its step should ever take. Stop it, or restart PerfWatch: the batch will be marked as interrupted and nothing collected so far is lost.</div>` : ''}
     ${now}
     <ol class="ledger">${steps.map((s) => `<li>${pill(s.status)}<span>${esc(s.label)}</span><span class="runs">${s.tool === 'lighthouse' && s.runs_total ? `${s.runs_done} ok${s.runs_failed ? `, ${s.runs_failed} failed` : ''}` : ''}</span>${s.reason ? `<span class="why">${esc(s.reason)}</span>` : ''}</li>`).join('')}</ol>
     ${c.logs?.length ? `<div class="logbox">${c.logs.slice(-14).map((l) => `<div class="${l.level}"><time>${esc(fmtDate(l.ts, { day: undefined, month: undefined, second: '2-digit' }))}</time>${esc(l.msg)}</div>`).join('')}</div>` : ''}

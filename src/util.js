@@ -45,11 +45,17 @@ export function runCommand(cmd, args = [], { timeoutMs = 60000, shell = false, e
   });
 }
 
-export function killTree(pid, signal = 'SIGKILL') {
+/**
+ * Kills a process and its children. On Windows this needs taskkill, which takes ~140 ms; it is
+ * started without waiting so the server never stalls. Pass { wait: true } only where the caller
+ * must know the process is gone (for example before deleting files it holds open).
+ */
+export function killTree(pid, { wait = false } = {}) {
   if (!pid) return;
   try {
-    if (process.platform === 'win32') execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
-    else process.kill(pid, signal);
+    if (process.platform !== 'win32') process.kill(pid, 'SIGKILL');
+    else if (wait) execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    else spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
   } catch { /* already gone */ }
 }
 

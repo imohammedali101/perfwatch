@@ -113,6 +113,8 @@ A comparison shows:
   - the runs on each side differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch, because runs within a batch share the same conditions.
 
   With fewer than 5 runs per side (or fewer than 4 batches per phase) a change is shown as *Better/Worse (low confidence)*. Run `npm run validate:accuracy` to check these thresholds on your own machine (section 15).
+
+  When runs vary a lot, the report also says how big a change those runs *could* have shown (for example "These runs vary too much to show changes smaller than 0.25 s for Largest Contentful Paint"), so *Within noise* is never mistaken for *no change*. More runs per test narrow that figure: roughly, twice the runs shows changes about 30% smaller.
 - **Notes** when columns used different Lighthouse or Chrome major versions, different emulation or throttling values, different run counts or throttling methods, and when a test is missing from some columns.
 
 A batch report automatically compares the batch with up to 5 previous batches of the same plan. Phase and overall reports compare all phases (up to 12).
@@ -148,7 +150,7 @@ Download as **Markdown** (the report), **JSON** (everything, for tools) or **CSV
 
 Set pass limits (95th and 99th percentile response time, failed requests, checks). The report shows requests per second, the latency distribution, where the time goes (connecting, TLS, server wait, receiving), per-step numbers and each limit's result.
 
-**Safety:** each load test needs you to tick *I own these sites or have permission to load test them*. Load tests are refused if they would exceed your limits, run last and alone in a batch, and can be stopped at any time. Only test sites you own or have written permission to test.
+**Safety:** each load test needs you to tick *I own these sites or have permission to load test them*. Load tests are refused if they would exceed your limits, run last and alone in a batch, and can be stopped at any time. Stopping asks k6 to finish through its own API, so the results up to that moment are kept. If PerfWatch itself is killed during a load test, k6 is stopped on the next start. Only test sites you own or have written permission to test.
 
 ## 9. Testing from other regions (free, optional)
 
@@ -192,6 +194,8 @@ npm run agent -- import bundle.json     # on your main computer
 - **One automatic retry** per failed run. Every failure is recorded and shown, never hidden.
 - **Crash recovery.** After a restart, an unfinished batch is marked *interrupted* and its results so far are kept. Chrome processes left over from a crash are closed on Windows, Mac and Linux (only processes using a PerfWatch profile folder).
 - **Errors are visible.** The sidebar shows how many errors were logged in the last 24 hours; `/api/health` reports the same count.
+- **Stuck batches are flagged.** If a batch makes no progress for longer than its current step could legitimately take (for example the Lighthouse time limit plus a minute), Overview says so.
+- **One server per data folder,** enforced by an operating-system lock that is released automatically even after a crash, so there is never a stale lock to delete.
 - **No double runs.** Each scheduled time slot has a unique id, including during daylight-saving changes. A slot is skipped and recorded if the previous batch is still running. A time that does not exist on the day clocks go forward is skipped.
 - **Raw data is never edited.** All statistics and reports are calculated from it.
 - **Environment recorded** with every batch and run: Lighthouse and Chrome versions, machine speed (benchmarkIndex), operating system, settings used.
@@ -260,9 +264,9 @@ No test framework is installed; the tests use Node's built-in runner.
 |---|---|---|
 | `npm test` | Unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, the runner's state machine (retry, timeout, Stop, crash recovery, pre-flight), PSI/CrUX parsing and retries, API security, imports, migrations, fault injection. Lighthouse is replaced by a scripted stand-in that uses real processes, so no Chrome is needed. | ~40 s |
 | `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if k6 is installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
-| `npm run test:perf` | Report build time on 12,000 runs (fails above 1 s). | ~30 s |
+| `npm run test:perf` | Report build time on 12,000 runs (fails above 1 s), and the cost of the endpoints the dashboard polls (status must stay under 50 ms). | ~1 min |
 | `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%) and detection of known +300 ms regressions (target 100%). Suggests minimum-change values. | 30–60 min |
 
 CI (`.github/workflows/ci.yml`) runs `npm test` on Windows, macOS and Linux with Node 22 and 24, and `npm run test:e2e` on Windows and Linux.
 
-**Soak test** (before relying on schedules): run a plan every 15 minutes for 48–72 hours and record `GET /api/diagnostics` (memory, open handles, temp folder and database size) every 10 minutes. Every series should level off after the first hours.
+**Soak test** (before relying on schedules): `npm run soak` runs batches back to back for 6 hours with the scripted Lighthouse stand-in (about a week of 15-minute schedules), samples `GET /api/diagnostics` every minute into a CSV, and prints PASS only if memory, open handles, the temp folder and database growth per batch stay flat and no errors are logged. `npm run soak -- --real --hours 48` does the same with real Chrome on a real 15-minute schedule (add `--url https://your.site/` to test your own page).

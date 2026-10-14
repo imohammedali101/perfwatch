@@ -159,7 +159,7 @@ export function compareColumns(columns, s) {
       if (!r) continue;
       const known = vals.filter((x) => x != null);
       const best = METRICS[id].higherBetter ? Math.max(...known) : Math.min(...known);
-      rows.push({ id, metric: METRICS[id].label, values: vals, ns: cells.map((g) => g?.metrics[id]?.n ?? 0), diff: r.diff, change: r.changePct, p: r.p, best,
+      rows.push({ id, metric: METRICS[id].label, values: vals, ns: cells.map((g) => g?.metrics[id]?.n ?? 0), diff: r.diff, change: r.changePct, p: r.p, best, threshold: r.threshold, detectable: r.detectable,
         assessment: r.assessment, confident: r.confident });
     }
     const warnings = [];
@@ -195,7 +195,11 @@ function compareMarkdown(cmp, h = '###') {
     out.push(table(['Metric', ...labels, 'Change', 'Assessment'], t.rows.map((r) => [
       r.metric, ...r.values.map((v) => (v == null ? '–' : v === r.best ? `**${fmt(r.id, v)}**` : fmt(r.id, v))),
       fmtChange(r), r.assessment])));
-    const notes = [...t.warnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${labels.length} columns (shown as –).`] : [])];
+    // Where the run-to-run spread is larger than the metric's minimum change, say how big a change
+    // these runs could actually show, so "Within noise" is not read as "no change".
+    const blind = t.rows.filter((r) => r.assessment === 'Within noise' && r.detectable != null && r.detectable > r.threshold * 1.1 && Math.abs(r.diff) < r.detectable);
+    const notes = [...t.warnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${labels.length} columns (shown as –).`] : []),
+      ...(blind.length ? [`These runs vary too much to show changes smaller than ${blind.map((r) => `${fmt(r.id, r.detectable)} for ${r.metric}`).join(', ')}. A real change below that would still read "Within noise"; more runs per test narrow it.`] : [])];
     if (notes.length) out.push(notes.map((n) => `- ${n}`).join('\n') + '\n');
   }
   return out;

@@ -67,3 +67,12 @@ test('CSV: cells that would run as spreadsheet formulas are neutralised', () => 
   // Numbers stay numbers.
   assert.ok(csv.includes(',0.05,'));
 });
+
+test('compare: a noisy test says how big a change it could have shown', () => {
+  const c1 = column('#1', runsOf([631, 640, 757, 760, 763], 'lcp', { batch: 1 }));
+  const c2 = column('#2', runsOf([650, 660, 770, 775, 780], 'lcp', { batch: 2 }));
+  const cmp = compareColumns([c1, c2], S);
+  const lcp = row(cmp, 'a.test', 'lcp');
+  assert.equal(lcp.assessment, 'Within noise');
+  assert.ok(lcp.detectable > 150, String(lcp.detectable));
+});

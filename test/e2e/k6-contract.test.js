@@ -34,3 +34,18 @@ test('a k6 smoke test produces a complete summary', { skip: !version && 'k6 is n
   assert.ok(progress.length > 0, 'no progress lines parsed from k6 output');
   console.log(`k6 ${version}: ${s.requests} requests`);
 });
+
+test('Stop through the k6 REST API ends the test early and keeps a summary', { skip: !version && 'k6 is not installed', timeout: 120000 }, async () => {
+  const profile = normalizeProfile({ type: 'smoke', permission: true, p95Ms: 5000, journey: [{ name: 'Home', url: `${site.origin}/` }] });
+  const { plan } = buildPlan(profile, { k6MaxVUs: 10, k6MaxDurationMin: 5, k6MaxRps: 100 });
+  const control = {};
+  const t0 = Date.now();
+  const done = runK6({ plan, k6Path: K6, workDir: path.join(DIRS.tmp, 'k6-stop'), control });
+  await new Promise((r) => setTimeout(r, 8000));
+  control.kill();
+  const r = await done;
+  assert.ok(Date.now() - t0 < 40000, `stop took ${Date.now() - t0} ms`);
+  assert.equal(r.error, 'Stopped by user');
+  assert.ok(r.summary, 'partial results were lost');
+  assert.ok(r.summary.requests > 0);
+});

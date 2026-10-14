@@ -4,7 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { Launcher } from 'chrome-launcher';
-import { all, get, run, tx, now, parse, log, getSettings, setMeta, usage, DATA_DIR, DIRS, SCHEMA_VERSION } from './db.js';
+import { all, get, run, tx, now, parse, log, getSettings, usage, DATA_DIR, DIRS, SCHEMA_VERSION } from './db.js';
 import { DEVICES, NETWORKS } from './presets.js';
 import { runLighthouse } from './tools/lighthouse.js';
 import { cleanupOrphans } from './tools/procs.js';
@@ -63,6 +63,25 @@ export function cancelBatch(id) {
 
 export function runnerState() { return { busy, batchId: ctx?.batchId ?? null }; }
 
+/**
+ * How many seconds a running batch is overdue for its next progress update (0 = fine).
+ * Progress is written at every step, run attempt and k6 progress line, so silence longer
+ * than the slowest legitimate gap for that kind of step means the runner is stuck.
+ */
+export function stallSeconds(progress, tool, settings, nowMs = Date.now()) {
+  if (!progress?.at) return 0;
+  const age = (nowMs - Date.parse(progress.at)) / 1000;
+  const limit = {
+    lighthouse: (settings.lighthouseTimeoutSec || 150) + 60, // one attempt, with its own time limit
+    k6: (progress.k6?.plannedSec || 0) + 360, // progress lines stop only after the planned duration + 5 min hard limit
+    psi: 3 * 120 + 20 + 60, // three 120 s attempts plus retry waits
+    crux: 3 * 2 * 30 + 20 + 60,
+    region: 600 + 120 + 120, // connect timeout + settle + reachability checks
+    crawl: 30 * 60, // discovery reports once; big crawls take minutes
+  }[tool] ?? 600; // pre-flight: reachability checks of up to 20 pages
+  return Math.max(0, Math.round(age - limit));
+}
+
 // ---------- startup ----------
 /** Ends a batch that can no longer continue, closing its open steps so nothing looks like it is still running. */
 function abandonBatch(id, status, error) {
@@ -83,8 +102,6 @@ export function recoverOnStartup() {
 }
 
 export function startRunner() {
-  setInterval(() => setMeta('heartbeat', now()), 5000);
-  setMeta('heartbeat', now());
   setInterval(tick, 2000);
 }
 

@@ -143,3 +143,18 @@ test('diagnostics needs auth and reports resource use', async () => {
 test('a second server on the same data folder refuses to start', async () => {
   await assert.rejects(startServer({ dataDir: srv.dataDir }), /already running/);
 });
+
+test('two servers starting at the same moment: exactly one wins', async () => {
+  const dataDir = fs.mkdtempSync(path.join(srv.dataDir, '..', 'perfwatch-race-'));
+  const results = await Promise.allSettled([startServer({ dataDir }), startServer({ dataDir }), startServer({ dataDir })]);
+  const winners = results.filter((r) => r.status === 'fulfilled');
+  try {
+    assert.equal(winners.length, 1);
+    for (const r of results.filter((x) => x.status === 'rejected')) assert.match(r.reason.message, /already running/);
+  } finally { for (const w of winners) await w.value.stop(); }
+  // The lock is released by the OS when the process ends, even without cleanup.
+  const again = await startServer({ dataDir });
+  await again.stop('SIGKILL');
+  const afterKill = await startServer({ dataDir });
+  await afterKill.stop();
+});

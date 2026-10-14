@@ -1,36 +1,27 @@
+import './instance-lock.js'; // must stay first: refuses to start before the database is touched
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { all, get, run, tx, now, parse, log, getSettings, saveSettings, getMeta, usage, errorStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
+import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, errorStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS } from './presets.js';
 import { normalizePlan, normalizeSchedule, describeSchedule, INTERVALS, validTimezone } from './plans.js';
 import { normalizeProfile, buildPlan } from './tools/k6.js';
-import { queuePlan, queueLoad, cancelBatch, runnerState, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
+import { queuePlan, queueLoad, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { startScheduler, nextRun } from './scheduler.js';
 import { buildReport, buildCsv, buildCompareReport, csvFromMeasurements } from './reports.js';
 import { labGroups, fieldRecords, summarize, verdict } from './stats.js';
 import { startMaintenance, backupNow, storageInfo, importBundle } from './maintenance.js';
-import { isAlive, safeRmSync } from './util.js';
+import { safeRmSync } from './util.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8787);
 const EXTRA_HOSTNAMES = (process.env.PERFWATCH_ALLOWED_HOSTNAMES || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
 
-// ---------- single instance lock ----------
-const LOCK = path.join(DATA_DIR, 'perfwatch.lock');
-try {
-  const other = Number(fs.readFileSync(LOCK, 'utf8'));
-  if (other && other !== process.pid && isAlive(other)) {
-    console.error(`PerfWatch is already running (process ${other}) on this data folder. Stop it first.`);
-    process.exit(1);
-  }
-} catch { /* no lock */ }
-fs.writeFileSync(LOCK, String(process.pid));
-const releaseLock = () => { try { if (fs.readFileSync(LOCK, 'utf8') === String(process.pid)) fs.rmSync(LOCK); } catch { /* ignore */ } };
-process.on('exit', releaseLock);
+// ---------- process lifecycle (the single-instance lock is in instance-lock.js) ----------
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { log(null, 'info', 'Shutting down'); process.exit(0); });
 // Last line of defence for a long-running service: log unexpected errors and keep running.
 process.on('uncaughtException', (e) => log(null, 'error', `Unexpected error, PerfWatch kept running: ${e?.stack || e}`));
@@ -148,8 +139,9 @@ function results(q) {
 
 function status() {
   const st = runnerState();
-  const hb = getMeta('heartbeat');
   const running = get("SELECT * FROM batches WHERE status = 'running' ORDER BY id LIMIT 1");
+  const progress = running ? parse(running.progress) : null;
+  const stepTool = progress?.stepId ? get('SELECT tool FROM steps WHERE id = ?', progress.stepId)?.tool : null;
   let current = null;
   if (running) {
     current = {
@@ -163,7 +155,7 @@ function status() {
   const nextRuns = plans.map((p) => ({ planId: p.id, name: p.name, at: nextRun(p.id, parse(p.schedule)) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
   return {
     now: now(), lighthouse: LH_VERSION, paused: getSettings().paused, timezone: getSettings().defaultTimezone, errors: errorStats(),
-    runner: { busy: st.busy, heartbeatAgeSec: hb ? Math.round((Date.now() - Date.parse(hb)) / 1000) : null },
+    runner: { busy: st.busy, stalledSec: running ? stallSeconds(progress, stepTool, getSettings()) : 0 },
     current,
     queue: all("SELECT id, name, kind, trigger, created_at FROM batches WHERE status = 'queued' ORDER BY id"),
     nextRuns,
@@ -311,12 +303,18 @@ route('GET', '/api/reports/:scope/:id', ({ params, query, res }) => {
 });
 route('POST', '/api/import', ({ body }) => { try { return importBundle(body); } catch (e) { throw bad(e.message); } });
 
+// Event-loop delay: how long requests and timers wait behind synchronous work (reports, backups).
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+
 // Resource use over time, for long-running (soak) checks. Authenticated, unlike /api/health.
 route('GET', '/api/diagnostics', () => {
   const dirSize = (d) => { let n = 0; try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); try { n += e.isDirectory() ? dirSize(p) : fs.statSync(p).size; } catch { /* vanished */ } } } catch { /* none */ } return n; };
   const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
   return {
     at: now(), uptimeSec: Math.round(process.uptime()), memory: process.memoryUsage(), activeResources: process.getActiveResourcesInfo().length,
+    // Since the previous call, so repeated sampling shows a trend rather than a lifetime total.
+    eventLoopDelayMs: (() => { const v = { p50: +(loopDelay.percentile(50) / 1e6).toFixed(1), p99: +(loopDelay.percentile(99) / 1e6).toFixed(1), max: +(loopDelay.max / 1e6).toFixed(1) }; loopDelay.reset(); return v; })(),
     tmpBytes: dirSize(DIRS.tmp), tmpEntries: fs.readdirSync(DIRS.tmp).length, dbBytes: size(DB_PATH) + size(`${DB_PATH}-wal`), ...errorStats(),
   };
 });

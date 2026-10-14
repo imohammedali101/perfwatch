@@ -65,3 +65,27 @@ test('slot ids differ per plan', () => {
   const t = Date.parse('2026-01-10T09:00:00Z');
   assert.notEqual(slotFor(1, s, t), slotFor(2, s, t));
 });
+
+test('fast nextRun matches the minute-by-minute scan (randomised, many time zones)', async () => {
+  const { nextRunScan } = await import('../../src/scheduler.js');
+  const zones = ['UTC', 'America/New_York', 'Europe/London', 'Asia/Kolkata', 'Asia/Kathmandu', 'Australia/Lord_Howe', 'Australia/Eucla', 'Pacific/Chatham', 'America/St_Johns', 'Pacific/Kiritimati'];
+  let seed = 42;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const pad = (x) => String(x).padStart(2, '0');
+  for (let i = 0; i < 120; i++) {
+    const s = rnd(2)
+      ? sched({ mode: 'times', times: [`${pad(rnd(24))}:${pad(rnd(60))}`, `${pad(rnd(24))}:${pad(rnd(60))}`].sort(), days: rnd(3) ? [] : [rnd(7)], timezone: zones[rnd(zones.length)] })
+      : sched({ mode: 'interval', intervalMin: [15, 30, 60, 120, 180, 240, 360, 720, 1440][rnd(9)], days: rnd(3) ? [] : [rnd(7)], timezone: zones[rnd(zones.length)] });
+    // Start times around the 2026 DST changes and at random points in the year.
+    const from = [Date.parse('2026-03-08T06:59:00Z'), Date.parse('2026-11-01T05:31:00Z'), Date.parse('2026-10-03T15:10:00Z'), Date.parse('2026-01-01T00:00:00Z') + rnd(365) * 86400e3 + rnd(1440) * 60e3][rnd(4)];
+    assert.equal(nextRun(i, s, from), nextRunScan(i, s, from), JSON.stringify({ s, from: new Date(from).toISOString() }));
+  }
+});
+
+test('nextRun is memoised within a minute', () => {
+  const s = sched({ times: ['09:00'], days: [3] });
+  const t = Date.parse('2026-01-05T10:00:10Z');
+  const a = nextRun(1, s, t);
+  assert.equal(nextRun(1, s, t + 20000), a);
+  assert.equal(nextRun(1, { ...s, times: ['10:30'] }, t + 20000) === a, false); // a changed schedule is not served from the memo
+});

@@ -9,6 +9,7 @@ import { all, get, run, now, saveSettings, writeLocalConfig, DIRS } from '../../
 import { queuePlan, queueLoad, cancelBatch, runBatchById, recoverOnStartup } from '../../src/runner.js';
 import { normalizePlan, normalizeSchedule } from '../../src/plans.js';
 import { isAlive, sleep } from '../../src/util.js';
+import { commandLines } from '../../src/tools/procs.js';
 import { startSite } from '../helpers/site.js';
 
 let site;
@@ -35,7 +36,9 @@ async function assertClean() {
   await sleep(2500); // temp folders are removed 1.5 s after each run
   const pidFile = path.join(DIRS.tmp, 'fake-chrome-pids.txt');
   const pids = fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : [];
-  for (const pid of pids) assert.equal(isAlive(pid), false, `Chrome stand-in ${pid} still running`);
+  // Windows reuses PIDs quickly, so a live PID only counts if it is still one of our Chrome stand-ins.
+  const cmds = commandLines(pids.filter(isAlive));
+  for (const [pid, cmd] of cmds) assert.ok(!cmd.includes('perfwatch-chrome-'), `Chrome stand-in ${pid} still running`);
   const left = fs.readdirSync(DIRS.tmp).filter((n) => n.startsWith('perfwatch-chrome-') || n.startsWith('job-'));
   assert.deepEqual(left, []);
   const tracked = JSON.parse(fs.readFileSync(path.join(DIRS.tmp, 'chrome-pids.json'), 'utf8'));

@@ -97,13 +97,28 @@ function normalCdf(z) {
  * is bigger) AND, with enough samples, statistically significant (Mann–Whitney, p < 0.05).
  * With too few samples the direction is still reported, marked low confidence.
  */
+/**
+ * Smallest change these samples can reliably show (about 80% power, 5% significance):
+ * 2.8 × σ × √(2/n), with σ estimated robustly from the interquartile range (σ ≈ IQR / 1.349).
+ * Null with fewer than 4 samples per side, where the spread itself is not known well enough.
+ */
+export function detectableChange(aSamples, bSamples) {
+  const a = aSamples.filter(Number.isFinite).sort((x, y) => x - y), b = bSamples.filter(Number.isFinite).sort((x, y) => x - y);
+  if (a.length < 4 || b.length < 4) return null;
+  const iqr = (s) => quantile(s, 0.75) - quantile(s, 0.25);
+  const sigma = (iqr(a) + iqr(b)) / 2 / 1.349;
+  return 2.8 * sigma * Math.sqrt(2 / Math.min(a.length, b.length));
+}
+
 export function assessChange(def, aSamples, bSamples, minSamples = 5) {
   const a = median(aSamples), b = median(bSamples);
   if (a == null || b == null) return null;
   const diff = b - a;
   const threshold = Math.max(def.mde ?? 0, 0.05 * Math.abs(a));
   const changePct = a === 0 ? null : (diff / Math.abs(a)) * 100;
-  const base = { a, b, diff, changePct, threshold, p: null, confident: false };
+  const dc = detectableChange(aSamples, bSamples);
+  const detectable = dc == null ? null : Math.max(threshold, dc);
+  const base = { a, b, diff, changePct, threshold, detectable, p: null, confident: false };
   if (Math.abs(diff) <= threshold) return { ...base, assessment: 'Within noise', confident: true };
   const dir = (def.higherBetter ? diff > 0 : diff < 0) ? 'Better' : 'Worse';
   const na = aSamples.filter(Number.isFinite).length, nb = bSamples.filter(Number.isFinite).length;

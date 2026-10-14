@@ -48,7 +48,7 @@ export function cleanupOrphans(logFn = () => {}) {
   const cmds = commandLines(alive);
   for (const pid of alive) {
     const hit = MARKERS.find(([m]) => cmds.get(pid)?.includes(m));
-    if (hit) { killTree(pid); logFn(`Killed leftover ${hit[1]} process ${pid}`); }
+    if (hit) { killTree(pid, { wait: true }); logFn(`Killed leftover ${hit[1]} process ${pid}`); }
   }
   try { fs.writeFileSync(PID_FILE, '[]'); } catch { /* ignore */ }
   for (const name of fs.readdirSync(DIRS.tmp)) {

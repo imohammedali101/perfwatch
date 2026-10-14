@@ -60,20 +60,21 @@ for (const scheme of ['light', 'dark']) {
     page.on('response', (r) => { if (r.status() >= 400) problems.push(`${at} HTTP ${r.status()}: ${r.url()}`); });
     try {
     await page.goto(`${srv.base}/?token=${srv.token}`, { waitUntil: 'networkidle0' });
-    for (const r of routes()) {
+    // Hash changes do not reload the page; wait for the dashboard to finish drawing the new route.
+    const go = async (r) => {
       at = r;
-      // Hash changes do not reload the page; wait for the dashboard to finish drawing the new route.
       const prev = await page.$eval('#view', (el) => el.dataset.ready || '');
       await page.evaluate((h) => { location.hash = h; }, `#${r}`);
       await page.waitForFunction((p) => { const v = document.querySelector('#view'); return v.dataset.ready && v.dataset.ready !== p; }, { timeout: 30000 }, prev)
         .catch((e) => { throw new Error(`${r} did not finish rendering within 30 s: ${e.message}`); });
-      const text = await page.$eval('#view', (el) => el.textContent);
+      return page.$eval('#view', (el) => el.textContent);
+    };
+    for (const r of routes()) {
+      const text = await go(r);
       assert.doesNotMatch(text, /could not load|could not start/i, `${r}: ${text.slice(0, 200)}`);
       assert.ok(text.trim().length > 20, `${r} rendered nothing`);
     }
-    at = 'xss check';
-    await page.goto(`${srv.base}/#/plans`, { waitUntil: 'networkidle0' });
-    assert.ok((await page.$eval('#view', (el) => el.textContent)).includes(XSS), 'hostile plan name should appear as text');
+    assert.ok((await go('/plans')).includes(XSS), 'hostile plan name should appear as text');
     assert.equal(await page.evaluate(() => window.__xss), undefined, 'injected markup ran');
     assert.deepEqual(problems, []);
     } catch (e) { await saveEvidence(page, `smoke-${scheme}`, problems, e); throw e; }

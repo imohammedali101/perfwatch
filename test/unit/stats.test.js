@@ -114,3 +114,19 @@ test('fmt formats units', () => {
   assert.equal(fmt('bytes', 2048), '2.00 MB');
   assert.equal(fmt('lcp', null), '–');
 });
+
+test('detectableChange: textbook minimum detectable difference from the spread', async () => {
+  const { detectableChange } = await import('../../src/stats.js');
+  // Bimodal LCP like the accuracy run (≈ 635 / 760 ms), 5 runs per side.
+  const a = [631, 640, 757, 760, 763], b = [790, 795, 1053, 1060, 1065];
+  const d = detectableChange(a, b);
+  assert.ok(d > 150 && d < 400, `detectable ${d}`);
+  assert.equal(detectableChange([1, 2, 3], [1, 2, 3]), null); // too few samples to know the spread
+  assert.equal(detectableChange([5, 5, 5, 5], [5, 5, 5, 5]), 0);
+  // More runs → smaller detectable change for the same spread.
+  const spread = (n) => Array.from({ length: n }, (_, i) => 2000 + (i % 2 ? 100 : -100));
+  assert.ok(detectableChange(spread(9), spread(9)) < detectableChange(spread(5), spread(5)));
+  const r = assessChange(METRICS.lcp, a, [700, 705, 770, 775, 780]);
+  assert.equal(r.assessment, 'Within noise');
+  assert.ok(r.detectable > r.threshold);
+});

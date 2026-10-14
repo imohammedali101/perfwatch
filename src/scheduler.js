@@ -24,11 +24,39 @@ export function slotFor(planId, sched, ts) {
   return hit ? `${planId}@${p.date}T${p.hh}:${p.mm}` : null;
 }
 
-export function nextRun(planId, sched, from = Date.now()) {
+/** Reference implementation: checks every minute of the next 8 days. Used as a fallback and in tests. */
+export function nextRunScan(planId, sched, from = Date.now()) {
   if (!sched?.enabled) return null;
   let t = Math.floor(from / 60000) * 60000 + 60000;
   for (let i = 0; i < 8 * 1440; i++, t += 60000) if (slotFor(planId, sched, t)) return new Date(t).toISOString();
   return null;
+}
+
+// Every UTC offset in use is a whole number of quarter hours, so a slot at local minute MM
+// falls on a UTC minute with the same remainder modulo 15. Checking only those minutes is
+// about 15 times cheaper than checking every minute, with the same answer.
+function nextRunFast(planId, sched, from) {
+  const residues = new Set(sched.mode === 'times' ? sched.times.map((t) => Number(t.slice(3)) % 15) : [0]);
+  let t = Math.floor(from / 60000) * 60000 + 60000;
+  for (let i = 0; i < 8 * 1440; i++, t += 60000) {
+    if (!residues.has((t / 60000) % 15)) continue;
+    if (slotFor(planId, sched, t)) return new Date(t).toISOString();
+  }
+  return undefined; // not found: let the full scan decide
+}
+
+// The answer only changes once a minute, but the dashboard asks every few seconds.
+const memo = { minute: -1, map: new Map() };
+export function nextRun(planId, sched, from = Date.now()) {
+  if (!sched?.enabled) return null;
+  const minute = Math.floor(from / 60000);
+  if (memo.minute !== minute) { memo.minute = minute; memo.map.clear(); }
+  const key = `${planId}|${JSON.stringify(sched)}`;
+  if (!memo.map.has(key)) {
+    const fast = nextRunFast(planId, sched, from);
+    memo.map.set(key, fast !== undefined ? fast : nextRunScan(planId, sched, from));
+  }
+  return memo.map.get(key);
 }
 
 function enqueue(plan, slotId, trigger) {
