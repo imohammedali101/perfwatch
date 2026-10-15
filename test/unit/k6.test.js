@@ -79,3 +79,42 @@ test('load-test caveats say when a result measured the wrong thing', async () =>
   assert.match(text, /75% of responses came from a CDN cache/);
   assert.deepEqual(loadTestCaveats({ generator: { cpuAvg: 30 }, droppedIterations: 0, statuses: { forbidden: 0, limited: 0 }, cache: { hit: 0, miss: 5, unknown: 5 } }), []);
 });
+
+test('rate-paced tests send no think time (the arrival rate is the pacing)', () => {
+  for (const type of ['constant-rate', 'breakpoint']) {
+    const { plan } = buildPlan(prof({ type, thinkMin: 1, thinkMax: 3 }), CAPS);
+    assert.deepEqual([plan.thinkMin, plan.thinkMax], [0, 0], type);
+  }
+  const { plan } = buildPlan(prof({ type: 'load', thinkMin: 1, thinkMax: 3 }), CAPS);
+  assert.deepEqual([plan.thinkMin, plan.thinkMax], [1, 3]);
+});
+
+test('breakpoint result: the rate reached when the limits failed', async () => {
+  const { breakpointResult } = await import('../../src/tools/k6.js');
+  const p = prof({ type: 'breakpoint', startRps: 10, maxRps: 200, durationMin: 1 });
+  // Same numbers as the measured run: aborted after 26 s of a 60 s ramp from 10 to 200 journeys/s.
+  const r = breakpointResult(p, { durationSec: 26, thresholds: [{ metric: 'http_req_duration', expr: 'p(95)<300', ok: false }] });
+  assert.equal(r.stopped, true);
+  assert.equal(Math.round(r.journeysPerSec), 92);
+  assert.equal(r.requestsPerSec, r.journeysPerSec * p.journey.length);
+  assert.deepEqual(r.failed, ['http_req_duration p(95)<300']);
+  assert.equal(breakpointResult(p, { durationSec: 61, thresholds: [] }).stopped, false); // ran the whole ramp
+  assert.equal(breakpointResult(prof({ type: 'load' }), { durationSec: 5, thresholds: [] }), null);
+});
+
+test('peak sustained throughput comes from the best 5-second window of completed journeys', async () => {
+  const { peakThroughput } = await import('../../src/tools/k6.js');
+  // Ramp, then a plateau at 80/s (the site's capacity), then a burst too short to count.
+  const s = []; let it = 0;
+  for (let t = 0; t <= 30; t++) { it += t < 10 ? t * 8 : 80; s.push({ t, it }); }
+  s.push({ t: 31, it: it + 500 });
+  assert.equal(Math.round(peakThroughput(s.slice(0, -1))), 80);
+  assert.equal(peakThroughput([{ t: 0, it: 0 }, { t: 2, it: 50 }]), null); // shorter than the window
+});
+
+test('breakpoint text leads with the sustained capacity', async () => {
+  const { breakpointText } = await import('../../src/reports.js');
+  const txt = breakpointText({ stopped: true, atSec: 26, journeysPerSec: 92.3, failed: ['http_req_duration p(95)<300'] }, null, 73.4);
+  assert.match(txt, /^Capacity about 73\.4 journeys\/s.*offering about 92 journeys\/s, 26 s into the ramp/);
+  assert.match(breakpointText({ stopped: false }, { maxRps: 200 }, 150), /Not reached.*200 journeys\/s.*150\.0/);
+});

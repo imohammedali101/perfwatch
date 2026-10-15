@@ -26,6 +26,9 @@ if (args.some((a) => a.endsWith('k6-script.js'))) {
   const dir = path.dirname(sumPath);
   fs.writeFileSync(path.join(dir, 'fake-k6.pid'), String(process.pid));
   const writeSummary = () => fs.writeFileSync(sumPath, fs.readFileSync(SUMMARY_FIXTURE));
+  // Like real k6 against a failing site: one warning per failed request.
+  for (let i = 0; i < Number(process.env.FAKE_K6_WARN_LINES || 0); i++) process.stderr.write(`time="2026-01-01T00:00:00Z" level=warning msg="Request Failed" error="Get \"http://127.0.0.1:1/\": dial tcp 127.0.0.1:1: connect: connection refused (attempt ${i})"
+`);
   const started = Date.now();
   const tick = setInterval(() => {
     const s = (Date.now() - started) / 1000;

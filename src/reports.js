@@ -259,6 +259,12 @@ export function buildCompareReport(q) {
   return { markdown: md.join('\n'), json, reportId, measurements, verdict: worse > better ? { label: 'Got worse', tone: 'bad', reason: '' } : better > worse ? { label: 'Got better', tone: 'ok', reason: '' } : { label: 'Mostly unchanged', tone: 'muted', reason: '' } };
 }
 
+// Capacity is the highest throughput actually sustained; k6 stops later than the true limit because
+// it judges thresholds over the whole run after a grace period (measured: stop rate 25% above capacity).
+export const breakpointText = (b, p, peak) => (b.stopped
+  ? `${peak != null ? `Capacity about ${peak.toFixed(1)} journeys/s (the highest rate the site actually completed over 5 s). ` : ''}Limits failed while k6 was offering about ${Math.round(b.journeysPerSec)} journeys/s, ${b.atSec} s into the ramp: ${b.failed.join(', ')}.`
+  : `Not reached: every limit held up to ${p?.maxRps ?? '?'} journeys/s, the top of the ramp${peak != null ? ` (highest completed rate ${peak.toFixed(1)}/s)` : ''}. Raise the maximum rate to find the limit.`);
+
 const cacheShare = (c) => {
   const total = c.hit + c.miss + c.unknown;
   if (!total) return '–';
@@ -273,7 +279,8 @@ const cacheShare = (c) => {
 export function loadTestCaveats(k) {
   const out = [];
   if (k.generator?.cpuAvg >= 80) out.push(`this computer's CPU averaged ${k.generator.cpuAvg}%, so it may have been the bottleneck rather than the site. Use fewer users or a stronger machine.`);
-  if (k.droppedIterations > 0) out.push(`${k.droppedIterations} journeys could not be started, so the planned load was not fully reached. Allow more virtual users.`);
+  if (k.droppedIterations > 0 && k.breakpoint?.stopped) out.push(`${k.droppedIterations} journeys could not be started as responses slowed near the limit. That is expected at a breaking point, unless this computer's CPU was also high.`);
+  else if (k.droppedIterations > 0) out.push(`${k.droppedIterations} journeys could not be started, so the planned load was not fully reached. Allow more virtual users.`);
   const refused = (k.statuses?.forbidden || 0) + (k.statuses?.limited || 0);
   if (refused) out.push(`the host refused or rate-limited ${refused} requests (403/429). Any limit reached here is the host's protection, not your site's capacity.`);
   const c = k.cache, total = c ? c.hit + c.miss + c.unknown : 0;
@@ -337,6 +344,7 @@ export function buildReport(scope, id, q = {}) {
     else findings.push(`No LCP change beyond normal run-to-run noise from ${span}.`);
   }
   for (const f of field.slice(0, 2)) if (f.field.lcp) findings.push(`Real users (CrUX, ${f.formFactor.toLowerCase()}, 75th percentile): LCP ${fmt('lcp', f.field.lcp.p75, true)} (${ratingLabel[f.field.lcp.rating]})${f.field.inp ? `, INP ${fmt('inp', f.field.inp.p75, true)} (${ratingLabel[f.field.inp.rating]})` : ''}.`);
+  for (const l of loads.slice(-1)) if (l.metrics.breakpoint) findings.push(`Breakpoint test: ${breakpointText(l.metrics.breakpoint, l.metrics.profile, l.metrics.peakJourneysPerSec)}`);
   for (const l of loads.slice(-1)) findings.push(`Load test (${K6_TYPES[l.metrics.type]?.label || l.metrics.type}, peak ${l.metrics.peakVUs} users): p95 ${Math.round(l.metrics.latency.p95)} ms, error rate ${pct(l.metrics.errorRate, 2)}, thresholds ${l.metrics.thresholdsPassed ? 'passed' : 'failed'}.`);
   for (const p of probes) for (const f of probeFlags(p.metrics).filter((x) => x.level === 'bad')) findings.push(`Network path, ${short(p.url)}: ${f.text}.`);
   const problemSteps = data.steps.filter((x) => ['failed', 'skipped', 'interrupted', 'cancelled'].includes(x.status));
@@ -429,6 +437,8 @@ export function buildReport(scope, id, q = {}) {
       ...(k.cache ? [['Answered from a CDN cache', cacheShare(k.cache)]] : []),
       ...(k.statuses ? [['Refused or rate-limited (403 / 429)', `${k.statuses.forbidden} / ${k.statuses.limited}`], ['Server errors (5xx) / network errors', `${k.statuses.server} / ${k.statuses.network}`]] : []),
       ...(k.droppedIterations != null ? [['Journeys k6 could not start', String(k.droppedIterations)]] : []),
+      ...(k.peakJourneysPerSec != null ? [['Highest sustained throughput (5 s window)', `${k.peakJourneysPerSec.toFixed(1)} journeys/s (${(k.peakJourneysPerSec * (k.profile?.journey?.length || 1)).toFixed(0)} requests/s)`]] : []),
+      ...(k.breakpoint ? [['Breaking point', breakpointText(k.breakpoint, k.profile, k.peakJourneysPerSec)]] : []),
     ]));
     const caveats = loadTestCaveats(k);
     if (caveats.length) md.push(caveats.map((c) => `- **Read with care:** ${c}`).join('\n') + '\n');

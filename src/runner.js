@@ -9,7 +9,7 @@ import { DEVICES, NETWORKS } from './presets.js';
 import { runLighthouse } from './tools/lighthouse.js';
 import { cleanupOrphans } from './tools/procs.js';
 import { runPsi, getCrux } from './tools/google.js';
-import { normalizeProfile, buildPlan, runK6, k6Version } from './tools/k6.js';
+import { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult } from './tools/k6.js';
 import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
 import { safeRmSync } from './util.js';
 import { crawl } from './tools/crawl.js';
@@ -395,7 +395,7 @@ async function runBatch(b) {
       onProgress: (p) => setProgress(id, { stepId: st.id, label: st.label, k6: { ...p, plannedSec: k6Plan.seconds } }),
       onLine: (l) => L(`k6: ${l}`, 'warn'),
     });
-    const metrics = r.summary ? { ...r.summary, type: k6cfg.profile.type, peakVUs: k6Plan.peakVUs, plannedSec: k6Plan.seconds, exitCode: r.exitCode, profile: k6cfg.profile, generator: r.generator } : null;
+    const metrics = r.summary ? { ...r.summary, type: k6cfg.profile.type, peakVUs: k6Plan.peakVUs, plannedSec: k6Plan.seconds, exitCode: r.exitCode, profile: k6cfg.profile, generator: r.generator, peakJourneysPerSec: r.peakThroughput, breakpoint: breakpointResult(normalizeProfile(k6cfg.profile), r.summary) } : null;
     const artifact = metrics ? writeArtifact(id, `k6-${st.id}`, metrics) : null;
     saveMeasurement({ batchId: id, stepId: st.id, tool: 'k6', url: k6cfg.profile.journey?.[0]?.url, device: k6cfg.profile.type, network: '-', region: 'local',
       ok: !!r.summary && !r.error, metrics, env: { k6: env.k6, durationSec: (Date.now() - started) / 1000 }, artifact, error: r.error });

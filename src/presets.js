@@ -67,8 +67,8 @@ export const K6_TYPES = {
   stress: { label: 'Stress', help: 'Steps through 50%, 100%, 150% and 200% of target users to find where things degrade.' },
   spike: { label: 'Spike', help: 'Jumps suddenly from a small baseline to the target, holds, then drops. Tests sudden bursts.' },
   soak: { label: 'Soak', help: 'Holds steady load for a long period to expose memory leaks and slow degradation.' },
-  'constant-rate': { label: 'Constant rate', help: 'Sends a fixed number of journeys per second regardless of response time. Precise throughput test.' },
-  breakpoint: { label: 'Breakpoint', help: 'Raises the request rate until the error or latency limits fail, then stops. Finds maximum capacity.' },
+  'constant-rate': { label: 'Constant rate', help: 'Sends a fixed number of journeys per second regardless of response time. Precise throughput test. The rate sets the pace, so no pauses are added between steps.' },
+  breakpoint: { label: 'Breakpoint', help: 'Raises the request rate until the error or latency limits fail, then stops. Reports capacity as the highest rate the site actually completed. No pauses between steps.' },
 };
 
 export function estimateRunSeconds(method) { return method === 'devtools' ? 45 : 25; }

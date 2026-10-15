@@ -146,8 +146,8 @@ Download as **Markdown** (the report), **JSON** (everything, for tools) or **CSV
 | Stress | Step through 50%, 100%, 150% and 200% of your user count to see where it degrades. |
 | Spike | Jump suddenly from a small baseline to full load. |
 | Soak | Hold steady load for a long time. Without server access you only see response times creeping up, so a few users (around 5) for a few hours is enough; 100 users for hours mostly stresses your own computer and your host's patience. |
-| Constant rate | Start a fixed number of journeys per second, whatever the response time. |
-| Breakpoint | Raise the rate until a limit fails, then stop, to find maximum capacity. |
+| Constant rate | Start a fixed number of journeys per second, whatever the response time. Pauses between steps are not used here: the rate sets the pace. |
+| Breakpoint | Raise the rate until a limit fails, then stop, to find maximum capacity. Capacity is reported as the highest rate the site actually completed over 5 seconds; k6 stops a little later than that, because it judges limits over the whole run (in our test against a server with a known limit, the completed rate matched it within 0.3%, while the stop point was 25% higher). |
 
 Set pass limits (95th and 99th percentile response time, failed requests, checks). The report shows requests per second, the latency distribution, where the time goes (connecting, TLS, server wait, receiving), per-step numbers and each limit's result.
 

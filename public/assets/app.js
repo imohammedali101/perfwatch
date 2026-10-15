@@ -649,8 +649,8 @@ page(/^\/load\/(new|\d+)$/, async (id) => {
       ${num('targetRps', 'Journeys per second', 'Started every second, whatever the response time.', 'constant-rate')}
       ${num('startRps', 'Start at (journeys/s)', '', 'breakpoint')}
       ${num('maxRps', 'Raise to (journeys/s)', 'Stops early once a limit fails.', 'breakpoint')}
-      ${num('thinkMin', 'Pause between steps, min (s)', '')}
-      ${num('thinkMax', 'Pause between steps, max (s)', '')}
+      ${num('thinkMin', 'Pause between steps, min (s)', '', 'smoke,load,stress,spike,soak')}
+      ${num('thinkMax', 'Pause between steps, max (s)', '', 'smoke,load,stress,spike,soak')}
     </div></fieldset>
     <hr class="section-rule">
     <fieldset><legend>Journey</legend><div id="journey">${p.journey.map(stepRow).join('')}</div>

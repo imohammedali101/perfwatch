@@ -137,8 +137,24 @@ export function buildPlan(p, settings) {
   return {
     errors,
     plan: { options, seconds: Math.round(seconds), peakVUs, peakRps, journey: p.journey, headers: p.headers,
-      thinkMin: p.thinkMin, thinkMax: p.thinkMax, timeout: `${p.timeoutSec}s` },
+      // Rate-paced tests: the arrival rate sets the pace. Pauses would only multiply the users needed
+      // (measured: 1-3 s pauses cut a 40 req/s constant-rate test to 22 req/s with 220 journeys dropped).
+      thinkMin: RATE_PACED.includes(p.type) ? 0 : p.thinkMin, thinkMax: RATE_PACED.includes(p.type) ? 0 : p.thinkMax, timeout: `${p.timeoutSec}s` },
   };
+}
+
+/**
+ * For a breakpoint test: the request rate reached when a limit failed and k6 stopped the test.
+ * The ramp is linear, so the rate at the stop time is exact; the limit itself was crossed shortly
+ * before (k6 judges thresholds over the run so far, after a 20 s grace period).
+ */
+export function breakpointResult(p, s) {
+  if (p?.type !== 'breakpoint' || !s) return null;
+  const hold = p.durationMin * 60;
+  const failed = (s.thresholds || []).filter((t) => !t.ok).map((t) => `${t.metric} ${t.expr}`);
+  const stopped = failed.length > 0 && s.durationSec < hold - 1;
+  const jps = p.startRps + ((p.maxRps - p.startRps) * Math.min(s.durationSec, hold)) / hold;
+  return { stopped, atSec: Math.round(s.durationSec), journeysPerSec: jps, requestsPerSec: jps * p.journey.length, failed };
 }
 
 export async function k6Version(k6Path) {
@@ -210,6 +226,25 @@ export function cpuSampler(everyMs = 5000) {
   };
 }
 
+/**
+ * Highest rate of completed journeys sustained over any window of at least 5 s, from k6's
+ * once-a-second progress lines. Once a site saturates, completions plateau at its real capacity,
+ * so this is the most direct capacity measure available without server access.
+ */
+export function peakThroughput(samples, windowSec = 5) {
+  let best = null;
+  for (let i = 0, j = 0; i < samples.length; i++) {
+    while (j < samples.length && samples[j].t - samples[i].t < windowSec) j++;
+    if (j === samples.length) break;
+    const rate = (samples[j].it - samples[i].it) / (samples[j].t - samples[i].t);
+    if (best == null || rate > best) best = rate;
+  }
+  return best;
+}
+
+const RATE_PACED = ['constant-rate', 'breakpoint'];
+const MAX_WARNINGS = 20;
+
 const freePort = () => new Promise((resolve, reject) => {
   const srv = net.createServer();
   srv.on('error', reject);
@@ -255,7 +290,8 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
 
     trackChild(child.pid, true); // found and stopped on the next start if PerfWatch dies mid-test
     const stopSampler = cpuSampler();
-    let tail = '', stopping = false, done = false;
+    let tail = '', stopping = false, done = false, warned = 0, suppressed = 0;
+    const progressSamples = [];
     const hardLimit = setTimeout(() => stop('Exceeded planned duration by more than 5 minutes'), (plan.seconds + 300) * 1000);
     let stopReason = null;
     async function stop(reason) {
@@ -275,8 +311,15 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
         const l = line.trim();
         if (!l) continue;
         const pm = l.match(/running \((?:(\d+)h)?(?:(\d+)m)?([\d.]+)s\), (\d+)\/(\d+) VUs, (\d+) complete/);
-        if (pm) onProgress({ elapsedSec: (+pm[1] || 0) * 3600 + (+pm[2] || 0) * 60 + parseFloat(pm[3]), vus: +pm[4], iterations: +pm[6] });
-        else if (/level=(error|warning)/.test(l)) onLine(l.replace(/^time="[^"]+"\s*/, ''));
+        if (pm) {
+          const p = { elapsedSec: (+pm[1] || 0) * 3600 + (+pm[2] || 0) * 60 + parseFloat(pm[3]), vus: +pm[4], iterations: +pm[6] };
+          progressSamples.push({ t: p.elapsedSec, it: p.iterations });
+          onProgress(p);
+        }
+        else if (/level=(error|warning)/.test(l)) {
+          // k6 warns once per failed request; on a failing site that is thousands per second. Keep a sample.
+          if (warned < MAX_WARNINGS) { warned++; onLine(l.replace(/^time="[^"]+"\s*/, '')); } else suppressed++;
+        }
       }
     };
     child.stdout.on('data', handle);
@@ -291,10 +334,11 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
       trackChild(child.pid, false);
       let summary = null;
       try { summary = parseSummary(JSON.parse(fs.readFileSync(sumPath, 'utf8'))); } catch { /* no summary */ }
+      if (suppressed) onLine(`${suppressed.toLocaleString('en-US')} more k6 warnings were not logged (usually one per failed request; the report counts errors by type).`);
       let error = err || null;
       if (!error && stopReason) error = stopReason;
       else if (!error && code !== 0 && code !== 99) error = `k6 exited with code ${code}: ${tail.trim().split('\n').slice(-2).join(' ')}`.slice(0, 400);
-      resolve({ ok: !!summary && !error, error, exitCode: code, summary, generator: stopSampler() });
+      resolve({ ok: !!summary && !error, error, exitCode: code, summary, generator: stopSampler(), peakThroughput: peakThroughput(progressSamples) });
     }
   });
 }

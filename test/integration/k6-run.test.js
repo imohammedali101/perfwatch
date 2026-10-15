@@ -88,3 +88,14 @@ test('Stop pressed the moment a load test starts is not lost', async () => {
   assert.equal(r.error, 'Stopped by user');
   assert.ok(Date.now() - t0 < 25000, `load test kept running for ${Date.now() - t0} ms after Stop`);
 });
+
+test('a failing site cannot flood the log: k6 warnings are capped and summarised', async () => {
+  process.env.FAKE_K6_SECONDS = '1';
+  process.env.FAKE_K6_WARN_LINES = '5000';
+  const lines = [];
+  try {
+    await runK6({ plan, k6Path: process.execPath, workDir: workDir(), onLine: (l) => lines.push(l) });
+  } finally { delete process.env.FAKE_K6_WARN_LINES; }
+  assert.ok(lines.length <= 21, `${lines.length} warning lines reached PerfWatch`);
+  assert.match(lines.at(-1), /^4,980 more k6 warnings were not logged/);
+});
