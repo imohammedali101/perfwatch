@@ -13,6 +13,7 @@ import { normalizeProfile, buildPlan, runK6, k6Version } from './tools/k6.js';
 import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
 import { safeRmSync } from './util.js';
 import { crawl } from './tools/crawl.js';
+import { probeUrl } from './tools/probe.js';
 
 const require = createRequire(import.meta.url);
 export const LH_VERSION = require('lighthouse/package.json').version;
@@ -75,6 +76,7 @@ export function stallSeconds(progress, tool, settings, nowMs = Date.now()) {
     lighthouse: (settings.lighthouseTimeoutSec || 150) + 60, // one attempt, with its own time limit
     k6: (progress.k6?.plannedSec || 0) + 360, // progress lines stop only after the planned duration + 5 min hard limit
     psi: 3 * 120 + 20 + 60, // three 120 s attempts plus retry waits
+    probe: 9 * 15 + 60, // up to 9 requests with a 15 s limit each
     crux: 3 * 2 * 30 + 20 + 60,
     region: 600 + 120 + 120, // connect timeout + settle + reachability checks
     crawl: 30 * 60, // discovery reports once; big crawls take minutes
@@ -197,10 +199,12 @@ async function runBatch(b) {
     }
     run('UPDATE batches SET env = ? WHERE id = ?', JSON.stringify(env), id);
   }
-  const steps = { preflight: addStep(id, seq++, 'preflight', 'Pre-flight checks'), crux: [], psi: [], regions: [], k6: null };
+  const steps = { preflight: addStep(id, seq++, 'preflight', 'Pre-flight checks'), probe: [], crux: [], psi: [], regions: [], k6: null };
   const regionLabel = (r) => (r === 'local' ? (plan?.regionLabel || 'local') : r);
   if (b.kind === 'audit') {
     const formFactors = [...new Set(plan.devices.map((d) => DEVICES[d].cruxFormFactor))];
+    // Older plans have no probe setting: treat as on.
+    if (plan.probe?.enabled !== false) for (const url of plan.urls) steps.probe.push(addStep(id, seq++, 'probe', `Network path: ${shortUrl(url)}`, { url, device: '-', network: 'probe', region: regionLabel('local') }));
     if (plan.crux.enabled) for (const url of plan.urls) for (const ff of formFactors) steps.crux.push(addStep(id, seq++, 'crux', `Real-user data (CrUX): ${shortUrl(url)}, ${ff.toLowerCase()}`, { url, device: ff, network: 'field', region: 'google' }));
     if (plan.psi.enabled) for (const url of plan.urls) for (const st of plan.psi.strategies) steps.psi.push(addStep(id, seq++, 'psi', `PageSpeed Insights: ${shortUrl(url)}, ${st}`, { url, device: `psi-${st}`, network: 'psi', region: 'google' }));
     for (const r of plan.regions) {
@@ -216,7 +220,7 @@ async function runBatch(b) {
   if (k6cfg) steps.k6 = addStep(id, seq++, 'k6', `Load test (k6): ${k6cfg.name}`, { region: 'local' });
 
   const skip = (st, reason) => markStep(st.id, 'skipped', { reason });
-  const allSteps = () => [...steps.crux, ...steps.psi, ...steps.regions.flatMap((r) => [r.connect, ...r.lh].filter(Boolean)), steps.k6].filter(Boolean);
+  const allSteps = () => [...steps.probe, ...steps.crux, ...steps.psi, ...steps.regions.flatMap((r) => [r.connect, ...r.lh].filter(Boolean)), steps.k6].filter(Boolean);
 
   // ---------- pre-flight ----------
   markStep(steps.preflight.id, 'running');
@@ -284,6 +288,17 @@ async function runBatch(b) {
     return true;
   };
 
+  // ---------- network path (DNS, TLS, redirects, CDN; 3 small requests per page) ----------
+  for (const st of steps.probe) {
+    if (stopIfCancelled()) return finishBatch(id);
+    if (!pending(st)) continue;
+    markStep(st.id, 'running', { runs_total: 1 });
+    setProgress(id, { stepId: st.id, label: st.label });
+    const p = await probeUrl(st.url);
+    saveMeasurement({ batchId: id, stepId: st.id, tool: 'probe', url: st.url, device: '-', network: 'probe', region: st.region, ok: p.ok, metrics: p, error: p.error });
+    markStep(st.id, p.ok ? 'done' : 'failed', { runs_done: p.ok ? 1 : 0, runs_failed: p.ok ? 0 : 1, reason: p.error });
+  }
+
   // ---------- CrUX (cached, no load on your site) ----------
   for (const st of steps.crux) {
     if (stopIfCancelled()) return finishBatch(id);
@@ -317,7 +332,7 @@ async function runBatch(b) {
     setProgress(id, { stepId: st.id, label: st.label });
     try {
       const r = await runPsi(st.url, st.device.replace('psi-', ''), s.googleApiKey, s.psiDailyBudget);
-      const artifact = writeArtifact(id, `psi-${st.id}`, { metrics: r.metrics, env: r.env, issues: r.issues });
+      const artifact = writeArtifact(id, `psi-${st.id}`, { metrics: r.metrics, env: r.env, issues: r.issues, profile: r.profile });
       saveMeasurement({ batchId: id, stepId: st.id, tool: 'psi', url: st.url, device: st.device, network: 'psi', region: 'google', ok: r.ok, metrics: r.metrics, env: r.env, artifact, error: r.error });
       markStep(st.id, r.ok ? 'done' : 'failed', { runs_done: r.ok ? 1 : 0, runs_failed: r.ok ? 0 : 1, reason: r.error });
     } catch (e) {
@@ -380,7 +395,7 @@ async function runBatch(b) {
       onProgress: (p) => setProgress(id, { stepId: st.id, label: st.label, k6: { ...p, plannedSec: k6Plan.seconds } }),
       onLine: (l) => L(`k6: ${l}`, 'warn'),
     });
-    const metrics = r.summary ? { ...r.summary, type: k6cfg.profile.type, peakVUs: k6Plan.peakVUs, plannedSec: k6Plan.seconds, exitCode: r.exitCode, profile: k6cfg.profile } : null;
+    const metrics = r.summary ? { ...r.summary, type: k6cfg.profile.type, peakVUs: k6Plan.peakVUs, plannedSec: k6Plan.seconds, exitCode: r.exitCode, profile: k6cfg.profile, generator: r.generator } : null;
     const artifact = metrics ? writeArtifact(id, `k6-${st.id}`, metrics) : null;
     saveMeasurement({ batchId: id, stepId: st.id, tool: 'k6', url: k6cfg.profile.journey?.[0]?.url, device: k6cfg.profile.type, network: '-', region: 'local',
       ok: !!r.summary && !r.error, metrics, env: { k6: env.k6, durationSec: (Date.now() - started) / 1000 }, artifact, error: r.error });
@@ -419,7 +434,8 @@ async function runLighthouseStep(id, st, plan, s, L) {
 }
 
 function finishBatch(id, error = null) {
-  const st = all("SELECT status FROM steps WHERE batch_id = ? AND tool != 'preflight'", id).map((r) => r.status);
+  // Status reflects the measurements asked for; pre-flight and the network path check are supporting steps.
+  const st = all("SELECT status FROM steps WHERE batch_id = ? AND tool NOT IN ('preflight', 'probe')", id).map((r) => r.status);
   let status;
   if (ctx?.cancelled) status = 'cancelled';
   else if (error && !st.some((x) => x === 'done' || x === 'partial')) status = 'failed';

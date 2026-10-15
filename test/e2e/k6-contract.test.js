@@ -14,7 +14,7 @@ before(async () => { site = await startSite(); });
 after(async () => { await site?.close(); });
 
 test('a k6 smoke test produces a complete summary', { skip: !version && 'k6 is not installed', timeout: 180000 }, async () => {
-  const profile = normalizeProfile({ type: 'smoke', permission: true, p95Ms: 5000, journey: [{ name: 'Home', url: `${site.origin}/` }, { name: 'Missing', url: `${site.origin}/nope`, expectStatus: 404 }] });
+  const profile = normalizeProfile({ type: 'smoke', permission: true, p95Ms: 5000, journey: [{ name: 'Home', url: `${site.origin}/cdn` }, { name: 'Missing', url: `${site.origin}/nope`, expectStatus: 404 }] });
   const { errors, plan } = buildPlan(profile, { k6MaxVUs: 10, k6MaxDurationMin: 5, k6MaxRps: 100 });
   assert.deepEqual(errors, []);
   const progress = [];
@@ -32,6 +32,11 @@ test('a k6 smoke test produces a complete summary', { skip: !version && 'k6 is n
   assert.ok(s.steps.every((x) => typeof x.p95 === 'number' && x.errorRate === 0));
   assert.equal(typeof s.phases.waiting.avg, 'number');
   assert.ok(progress.length > 0, 'no progress lines parsed from k6 output');
+  // The fixture's /cdn page answers MISS once, then HIT; /nope sends no cache header.
+  assert.ok(s.cache.hit > 0 && s.cache.miss === 1 && s.cache.unknown > 0, JSON.stringify(s.cache));
+  assert.ok(s.statuses.ok > 0 && s.statuses.client > 0 && s.statuses.limited === 0, JSON.stringify(s.statuses));
+  assert.equal(s.droppedIterations, 0);
+  assert.ok(r.generator.cpuAvg != null, 'generator CPU missing');
   console.log(`k6 ${version}: ${s.requests} requests`);
 });
 

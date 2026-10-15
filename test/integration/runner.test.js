@@ -196,3 +196,16 @@ test('restart recovery: running batches become interrupted and leftover Chrome a
     assert.equal(isAlive(stranger.pid), true, 'a process without our profile folder must never be killed');
   } finally { orphan.kill('SIGKILL'); k6orphan.kill('SIGKILL'); stranger.kill('SIGKILL'); }
 });
+
+test('the network path check runs once per page and lands in the report', async () => {
+  const { buildReport } = await import('../../src/reports.js');
+  const id = await runPlan({ urls: [`${site.origin}/r1?fake=ok`], runs: 1 });
+  const [st] = steps(id, 'probe');
+  assert.equal(st.status, 'done');
+  const m = all("SELECT metrics FROM measurements WHERE batch_id = ? AND tool = 'probe'", id);
+  assert.equal(m.length, 1);
+  assert.equal(JSON.parse(m[0].metrics).redirects.length, 3);
+  assert.match(buildReport('batch', id).markdown, /### 3e\. Network path[\s\S]*\| 3 \(/);
+  const off = await runPlan({ urls: [u('fake=ok')], runs: 1, probe: { enabled: false } });
+  assert.equal(steps(off, 'probe').length, 0);
+});

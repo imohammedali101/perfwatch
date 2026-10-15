@@ -62,5 +62,20 @@ test('parseSummary: k6 JSON summary fixture', () => {
   assert.equal(s.steps[0].name, 'Home');
   assert.equal(s.steps[0].errorRate, 0.02);
   assert.equal(s.phases.waiting.avg, 90);
+  assert.equal(s.droppedIterations, 4);
+  assert.deepEqual(s.cache, { hit: 90, miss: 10, unknown: 20 });
+  assert.deepEqual(s.statuses, { ok: 110, redirect: 0, forbidden: 0, limited: 8, client: 0, server: 2, network: 0 });
   assert.equal(parseSummary(null).requests, 0);
+  assert.equal(parseSummary(null).droppedIterations, 0);
+});
+
+test('load-test caveats say when a result measured the wrong thing', async () => {
+  const { loadTestCaveats } = await import('../../src/reports.js');
+  const s = parseSummary(JSON.parse(fs.readFileSync(new URL('../fixtures/k6-summary.json', import.meta.url))));
+  const text = loadTestCaveats({ ...s, generator: { cpuAvg: 91, cpuMax: 100, cores: 8 } }).join(' ');
+  assert.match(text, /CPU averaged 91%/);
+  assert.match(text, /4 journeys could not be started/);
+  assert.match(text, /rate-limited 8 requests/);
+  assert.match(text, /75% of responses came from a CDN cache/);
+  assert.deepEqual(loadTestCaveats({ generator: { cpuAvg: 30 }, droppedIterations: 0, statuses: { forbidden: 0, limited: 0 }, cache: { hit: 0, miss: 5, unknown: 5 } }), []);
 });

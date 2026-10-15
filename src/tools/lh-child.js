@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import lighthouse from 'lighthouse';
 import * as chromeLauncher from 'chrome-launcher';
-import { extractMetrics, extractEnv, extractIssues, runFailed } from './lhr.js';
+import { extractMetrics, extractEnv, extractIssues, extractProfile, runFailed } from './lhr.js';
 
 const send = (msg) => { try { process.send?.(msg); } catch { /* parent gone */ } };
 
@@ -36,6 +36,7 @@ async function main() {
       metrics: extractMetrics(lhr),
       env: extractEnv(lhr),
       issues: extractIssues(lhr),
+      profile: extractProfile(lhr),
       timingMs: lhr?.timing?.total ?? null,
     };
     fs.writeFileSync(job.outPath, zlib.gzipSync(JSON.stringify(artifact)));

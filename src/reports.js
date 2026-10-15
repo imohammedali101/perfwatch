@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import { all, get, parse, getSettings, DATA_DIR } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES } from './presets.js';
 import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange } from './stats.js';
+import { probeFlags } from './tools/probe.js';
 
 const DONE = ['done', 'partial'];
 export const deviceLabel = (id) => DEVICES[id]?.label || (id?.startsWith('psi-') ? `PSI ${id.slice(4)}` : id);
@@ -258,6 +259,28 @@ export function buildCompareReport(q) {
   return { markdown: md.join('\n'), json, reportId, measurements, verdict: worse > better ? { label: 'Got worse', tone: 'bad', reason: '' } : better > worse ? { label: 'Got better', tone: 'ok', reason: '' } : { label: 'Mostly unchanged', tone: 'muted', reason: '' } };
 }
 
+const cacheShare = (c) => {
+  const total = c.hit + c.miss + c.unknown;
+  if (!total) return '–';
+  if (c.hit + c.miss === 0) return 'No cache headers seen';
+  return `${Math.round((c.hit / total) * 100)}% (${c.hit} of ${total} responses)`;
+};
+
+/**
+ * Reasons a load-test result may not mean what it seems. Seen only from outside the server, these
+ * are the signs that it measured this computer, the CDN or the host's protection instead of the site.
+ */
+export function loadTestCaveats(k) {
+  const out = [];
+  if (k.generator?.cpuAvg >= 80) out.push(`this computer's CPU averaged ${k.generator.cpuAvg}%, so it may have been the bottleneck rather than the site. Use fewer users or a stronger machine.`);
+  if (k.droppedIterations > 0) out.push(`${k.droppedIterations} journeys could not be started, so the planned load was not fully reached. Allow more virtual users.`);
+  const refused = (k.statuses?.forbidden || 0) + (k.statuses?.limited || 0);
+  if (refused) out.push(`the host refused or rate-limited ${refused} requests (403/429). Any limit reached here is the host's protection, not your site's capacity.`);
+  const c = k.cache, total = c ? c.hit + c.miss + c.unknown : 0;
+  if (total && c.hit / total > 0.5) out.push(`${Math.round((c.hit / total) * 100)}% of responses came from a CDN cache, so this mostly measured the CDN, not your origin server.`);
+  return out;
+}
+
 const testLabel = (g) => `${short(g.url)}, ${deviceLabel(g.device)}, ${networkLabel(g.network)}${g.region && g.region !== 'local' && g.region !== 'google' ? `, ${g.region}` : ''}`;
 
 function readArtifact(rel) {
@@ -277,6 +300,7 @@ export function buildReport(scope, id, q = {}) {
   const labPsi = groups.filter((g) => g.tool === 'psi');
   const field = fieldRecords(data.measurements);
   const loads = data.measurements.filter((m) => m.tool === 'k6' && m.metrics?.latency);
+  const probes = [...new Map(data.measurements.filter((m) => m.tool === 'probe').map((m) => [m.url, m])).values()]; // latest per page
   let v = verdict(labLh.length ? labLh : labPsi);
   if (!labLh.length && !labPsi.length && loads.length) {
     const failed = loads.filter((l) => !l.metrics.thresholdsPassed).length;
@@ -314,6 +338,7 @@ export function buildReport(scope, id, q = {}) {
   }
   for (const f of field.slice(0, 2)) if (f.field.lcp) findings.push(`Real users (CrUX, ${f.formFactor.toLowerCase()}, 75th percentile): LCP ${fmt('lcp', f.field.lcp.p75, true)} (${ratingLabel[f.field.lcp.rating]})${f.field.inp ? `, INP ${fmt('inp', f.field.inp.p75, true)} (${ratingLabel[f.field.inp.rating]})` : ''}.`);
   for (const l of loads.slice(-1)) findings.push(`Load test (${K6_TYPES[l.metrics.type]?.label || l.metrics.type}, peak ${l.metrics.peakVUs} users): p95 ${Math.round(l.metrics.latency.p95)} ms, error rate ${pct(l.metrics.errorRate, 2)}, thresholds ${l.metrics.thresholdsPassed ? 'passed' : 'failed'}.`);
+  for (const p of probes) for (const f of probeFlags(p.metrics).filter((x) => x.level === 'bad')) findings.push(`Network path, ${short(p.url)}: ${f.text}.`);
   const problemSteps = data.steps.filter((x) => ['failed', 'skipped', 'interrupted', 'cancelled'].includes(x.status));
   if (problemSteps.length) findings.push(`${problemSteps.length} step${problemSteps.length === 1 ? '' : 's'} failed or were skipped (see section 5).`);
   md.push(findings.length ? findings.map((f) => `- ${f}`).join('\n') + '\n' : '_No results in this scope yet._\n');
@@ -358,10 +383,19 @@ export function buildReport(scope, id, q = {}) {
   for (const g of labLh) {
     md.push(`#### ${testLabel(g)}\n`);
     md.push(table(head, metricRows(g, [...CORE_METRICS, 'tti', 'bytes', 'requests'])));
-    const issues = issueKeys.has(g.key) ? readArtifact(latestRun.get(g.key)?.artifact)?.issues || [] : [];
+    const art = issueKeys.has(g.key) ? readArtifact(latestRun.get(g.key)?.artifact) : null;
+    const issues = art?.issues || [];
     if (issues.length) {
       md.push('Top improvement opportunities (latest run):\n');
       md.push(issues.slice(0, 5).map((i) => `- ${i.title}${i.display ? ` (${i.display})` : ''}`).join('\n') + '\n');
+    }
+    const prof = art?.profile;
+    if (prof?.mainThread?.length) {
+      const sec = (x) => `${(x / 1000).toFixed(2)} s`;
+      const lines = [`- Main-thread time: ${prof.mainThread.slice(0, 4).map((x) => `${x.label} ${sec(x.ms)}`).join(', ')}`];
+      if (prof.scripts.length) lines.push(`- Costliest scripts: ${prof.scripts.slice(0, 3).map((x) => `${short(x.url)} ${sec(x.totalMs)}`).join(', ')}`);
+      if (prof.longTasks.length) lines.push(`- Longest tasks (block clicks and taps): ${prof.longTasks.slice(0, 3).map((x) => `${x.ms} ms in ${short(x.url)}`).join(', ')}`);
+      md.push(`Where the browser's time went (latest run, simulated device):\n\n${lines.join('\n')}\n`);
     }
   }
   if (labPsi.length) {
@@ -391,7 +425,13 @@ export function buildReport(scope, id, q = {}) {
       ['Checks passed', k.checks.rate != null ? `${pct(k.checks.rate, 2)} (${k.checks.fails} failed)` : '–'],
       ['Data received / sent', `${k.dataReceivedMB.toFixed(1)} MB / ${k.dataSentMB.toFixed(1)} MB`],
       ['Thresholds', k.thresholdsPassed ? 'All passed' : 'One or more failed'],
+      ...(k.generator ? [['This computer\'s CPU during the test', k.generator.cpuAvg == null ? '–' : `${k.generator.cpuAvg}% average, ${k.generator.cpuMax}% peak (${k.generator.cores} cores)`]] : []),
+      ...(k.cache ? [['Answered from a CDN cache', cacheShare(k.cache)]] : []),
+      ...(k.statuses ? [['Refused or rate-limited (403 / 429)', `${k.statuses.forbidden} / ${k.statuses.limited}`], ['Server errors (5xx) / network errors', `${k.statuses.server} / ${k.statuses.network}`]] : []),
+      ...(k.droppedIterations != null ? [['Journeys k6 could not start', String(k.droppedIterations)]] : []),
     ]));
+    const caveats = loadTestCaveats(k);
+    if (caveats.length) md.push(caveats.map((c) => `- **Read with care:** ${c}`).join('\n') + '\n');
     const L = k.latency;
     md.push('Response time (ms):\n');
     md.push(table(['Min', 'Median', 'Average', 'P90', 'P95', 'P99', 'Max'], [[L.min, L.med, L.avg, L.p90, L.p95, L.p99, L.max].map((x) => (x == null ? '–' : x.toFixed(1)))]));
@@ -403,6 +443,19 @@ export function buildReport(scope, id, q = {}) {
       md.push(table(['Step', 'Requests', 'Median ms', 'P95 ms', 'P99 ms', 'Failed'], k.steps.map((x) => [x.name, String(x.count ?? 0), (x.med ?? 0).toFixed(1), (x.p95 ?? 0).toFixed(1), (x.p99 ?? 0).toFixed(1), pct(x.errorRate, 2)])));
     }
     md.push(table(['Threshold', 'Rule', 'Result'], k.thresholds.map((t) => [t.metric, t.expr, t.ok ? 'Passed' : 'Failed'])));
+  }
+
+  md.push('### 3e. Network path (from this computer, latest batch)\n');
+  if (!probes.length) md.push('_No network path checks in this scope._\n');
+  else {
+    md.push('Measured before any page code runs. "Origin first byte" is a cache-busted request, so it shows your server\'s own response time even behind a CDN.\n');
+    const v = (x, unit = ' ms') => (x == null ? '–' : `${Math.round(x)}${unit}`);
+    md.push(table(['Page', 'DNS', 'Connect', 'TLS', 'First byte', 'Origin first byte', 'Redirects', 'HTTP', 'TLS version', 'Certificate', 'Compression', 'CDN cache (1st / repeat)'], probes.map(({ url, metrics: p }) => p.ok
+      ? [short(url), v(p.dnsMs), v(p.tcpMs), v(p.tlsMs), v(p.ttfbMs), v(p.originTtfbMs), p.redirects.length ? `${p.redirects.length} (${v(p.redirectMs)})` : '0', p.httpVersion || '–', p.security?.tlsVersion || '–',
+        p.certDaysLeft == null ? '–' : `${p.certDaysLeft} days left${p.security?.trusted === false ? ', not trusted' : ''}`, p.compression || 'none', `${p.cache.first} / ${p.cache.repeat ?? '–'}`]
+      : [short(url), ...Array(10).fill('–'), p.error || 'failed'])));
+    const notes = probes.flatMap((m) => probeFlags(m.metrics).filter((f) => f.level !== 'info').map((f) => `- ${f.level === 'bad' ? '**Problem:**' : 'Note:'} ${short(m.url)}: ${f.text}`));
+    if (notes.length) md.push(notes.join('\n') + '\n');
   }
 
   // 4. Comparison

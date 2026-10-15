@@ -50,6 +50,7 @@ To stop PerfWatch, press `Ctrl+C`. Scheduled tests only run while PerfWatch is r
 | Throttling | *Simulated* is the most consistent and the default. *Applied* is slower and closer to a real slow connection. |
 | Regions | This computer, plus any VPN regions you set up (section 9). |
 | Google data | PageSpeed Insights (mobile and/or desktop) and real-user CrUX data. |
+| Network path check | On by default. Per page: DNS, connection and TLS time, TLS version, certificate expiry and trust, HTTP/2, redirects, compression, CDN cache state, and your origin's own response time (a cache-busting request reaches the server behind the CDN). 3 small requests and about 1 second per page. |
 | Load test | Optionally run a k6 load test at the end of every batch. |
 | Schedule | A fixed interval (every 15 minutes to daily) or set times of day, in any timezone, on chosen weekdays. |
 
@@ -126,7 +127,7 @@ Every report (single batch, phase, or overall date range) has the same structure
 | Header | Period, timezone, batches, generated time, report ID |
 | 1. Summary | Verdict (Good / Needs attention / Unreliable) and key findings in plain language |
 | 2. Data quality | Batches completed versus planned, run counts, failures, versions, machine speed, warnings |
-| 3. Results | Lab (Lighthouse), lab (PSI), field (CrUX) and load (k6) in separate tables, plus top improvement opportunities |
+| 3. Results | Lab (Lighthouse), lab (PSI), field (CrUX), load (k6) and network path in separate tables, plus top improvement opportunities and where the browser's main-thread time went (by activity, costliest scripts, longest tasks) for the 25 slowest tests |
 | 4. Comparison | This batch next to up to 5 earlier batches of the plan, or all phases side by side, per metric; a change only counts as better or worse when it is bigger than normal run-to-run variation |
 | 5. Failures and skips | Every failed or skipped step and run, with the reason |
 | 6. Configuration | Exactly what was tested and on which machine and versions |
@@ -144,13 +145,21 @@ Download as **Markdown** (the report), **JSON** (everything, for tools) or **CSV
 | Load | Measure normal peak traffic: ramp up, hold, ramp down. |
 | Stress | Step through 50%, 100%, 150% and 200% of your user count to see where it degrades. |
 | Spike | Jump suddenly from a small baseline to full load. |
-| Soak | Hold load for a long time to expose memory leaks. |
+| Soak | Hold steady load for a long time. Without server access you only see response times creeping up, so a few users (around 5) for a few hours is enough; 100 users for hours mostly stresses your own computer and your host's patience. |
 | Constant rate | Start a fixed number of journeys per second, whatever the response time. |
 | Breakpoint | Raise the rate until a limit fails, then stop, to find maximum capacity. |
 
 Set pass limits (95th and 99th percentile response time, failed requests, checks). The report shows requests per second, the latency distribution, where the time goes (connecting, TLS, server wait, receiving), per-step numbers and each limit's result.
 
+**Is the result really about your site?** Seen from outside, three things can quietly make a load test measure something else. The report checks each one and warns you:
+
+- **Your own computer was the bottleneck:** its CPU is sampled during the test; above 80% on average, response times may be your machine's. k6's count of journeys it could not start is shown too.
+- **You tested the CDN, not your server:** responses are counted as cache hits or misses from the CDN's headers. If most were hits, the test mostly measured the CDN.
+- **The host started refusing you:** 403 and 429 answers are counted separately. A "breaking point" caused by rate limiting is your host's protection, not your site's capacity.
+
 **Safety:** each load test needs you to tick *I own these sites or have permission to load test them*. Load tests are refused if they would exceed your limits, run last and alone in a batch, and can be stopped at any time. Stopping asks k6 to finish through its own API, so the results up to that moment are kept. If PerfWatch itself is killed during a load test, k6 is stopped on the next start. Only test sites you own or have written permission to test.
+
+**Public site, no server access:** many hosts and CDNs treat heavy traffic from one address as an attack and may block your IP, and shared hosting or site builders often forbid load tests in their terms. Check your provider's policy, start with a Smoke test, and keep the default limits (200 users, 30 minutes). Everything you see is from the outside: response times and errors, never the server's CPU, memory or database.
 
 ## 9. Testing from other regions (free, optional)
 

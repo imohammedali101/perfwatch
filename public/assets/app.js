@@ -478,6 +478,7 @@ page(/^\/plans\/(new|\d+)$/, async (id) => {
         <label class="check"><input type="checkbox" id="psi" ${c.psi.enabled ? 'checked' : ''}><span>PageSpeed Insights<span class="hint">Lighthouse on Google's servers, one call per page and strategy. Counts against your daily budget (${settings.psiDailyBudget}).</span></span></label>
         <label class="check"><input type="checkbox" id="psi-mobile" ${c.psi.strategies.includes('mobile') ? 'checked' : ''}><span>PSI mobile</span></label>
         <label class="check"><input type="checkbox" id="psi-desktop" ${c.psi.strategies.includes('desktop') ? 'checked' : ''}><span>PSI desktop</span></label>
+        <label class="check"><input type="checkbox" id="probe" ${c.probe?.enabled !== false ? 'checked' : ''}><span>Network path check<span class="hint">DNS, TLS certificate, redirects, compression and CDN cache, plus your origin's own response time. 3 small requests per page.</span></span></label>
         <label class="check"><input type="checkbox" id="crux" ${c.crux.enabled ? 'checked' : ''}><span>Real-user data (CrUX)<span class="hint">Chrome users over the last 28 days. Cached for ${settings.cruxCacheHours} hours.</span></span></label>
       </div>${settings.googleApiKeySet ? '' : '<p class="notice warn">No Google API key is saved. CrUX is skipped and PSI uses a small shared quota. Add a key in <a href="#/settings">Settings</a>.</p>'}</fieldset>
     <hr class="section-rule">
@@ -510,7 +511,7 @@ page(/^\/plans\/(new|\d+)$/, async (id) => {
       devices: checked('device'), networks: checked('network'), regions: checked('region'),
       runs: Number($('#runs').value), warmup: $('#warmup').checked, method: $('#method').value,
       psi: { enabled: $('#psi').checked, strategies: [$('#psi-mobile').checked && 'mobile', $('#psi-desktop').checked && 'desktop'].filter(Boolean) },
-      crux: { enabled: $('#crux').checked }, k6ProfileId: $('#k6').value ? Number($('#k6').value) : null,
+      crux: { enabled: $('#crux').checked }, probe: { enabled: $('#probe').checked }, k6ProfileId: $('#k6').value ? Number($('#k6').value) : null,
       crawl: { enabled: $('#cr-on').checked, depth: Number($('#cr-depth').value), maxPages: Number($('#cr-max').value), scope: $('#cr-scope').value,
         ignoreQuery: $('#cr-query').checked, respectRobots: $('#cr-robots').checked, exclude: $('#cr-ex').value.split('\n').map((x) => x.trim()).filter(Boolean) },
     },

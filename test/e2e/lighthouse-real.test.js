@@ -18,7 +18,7 @@ before(async () => { site = await startSite(); });
 after(async () => { await site?.close(); });
 
 test('a real audit succeeds and cleans up after itself', { skip: !hasChrome && 'Chrome is not installed', timeout: 240000 }, async () => {
-  const p = normalizePlan({ urls: [`${site.origin}/docs/a`], devices: ['desktop-1350'], networks: ['none'], runs: 1, warmup: false }, { regions: [] });
+  const p = normalizePlan({ urls: [`${site.origin}/heavy?busy=200`], devices: ['desktop-1350'], networks: ['none'], runs: 1, warmup: false }, { regions: [] });
   const planId = Number(run('INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)', 'real', JSON.stringify(p.config), JSON.stringify(normalizeSchedule({}, { defaultTimezone: 'UTC' }).schedule), now(), now()).lastInsertRowid);
   const id = queuePlan(planId, 'manual');
   await runBatchById(id);
@@ -27,6 +27,11 @@ test('a real audit succeeds and cleans up after itself', { skip: !hasChrome && '
   const metrics = JSON.parse(m[0].metrics), env = JSON.parse(m[0].env);
   assert.ok(metrics.score > 0 && metrics.lcp > 0 && metrics.fcp > 0, JSON.stringify(metrics));
   assert.match(env.chromeVersion, /^\d+\./);
+  // The main-thread profile is kept from the same run, and both new report sections are filled.
+  const { buildReport } = await import('../../src/reports.js');
+  const md = buildReport('batch', id).markdown;
+  assert.match(md, /Where the browser's time went[\s\S]*Main-thread time: Script Evaluation/);
+  assert.match(md, /### 3e\. Network path[\s\S]*\| 127\.0\.0\.1/);
   assert.equal(env.lighthouseVersion, JSON.parse(fs.readFileSync(new URL('../../node_modules/lighthouse/package.json', import.meta.url))).version);
   // Chrome profile folders and job files are removed (a few seconds on Windows while Chrome lets go).
   let left = [];

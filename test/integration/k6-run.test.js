@@ -29,6 +29,7 @@ test('a finished load test returns its summary', async () => {
   assert.equal(r.error, null);
   assert.equal(r.summary.requests, 120);
   assert.ok(progress.length > 0);
+  assert.ok(r.generator && r.generator.cores > 0, 'CPU of the load generator was not sampled');
 });
 
 test('Stop ends k6 gracefully on every OS and keeps the partial summary', async () => {

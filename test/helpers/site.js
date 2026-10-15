@@ -1,14 +1,17 @@
 // Local fixture website for crawler, pre-flight and real-Lighthouse tests.
 import http from 'node:http';
+import https from 'node:https';
+import zlib from 'node:zlib';
 
 const page = (title, links = [], extra = '') => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>
 <body><h1>${title}</h1>${links.map((l) => `<a href="${l}">${l}</a>`).join(' ')}${extra}</body></html>`;
 
-/** Starts the site on a free port. Pass `other` (another site's origin) to create cross-host redirects. */
-export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow: /private/open\n', other = null, host = '127.0.0.1' } = {}) {
+/** Starts the site on a free port. `other`: another origin for cross-host redirects. `tls`: { key, cert } serves HTTPS. */
+export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow: /private/open\n', other = null, host = '127.0.0.1', tls = null } = {}) {
   const hits = [];
   const state = { robots };
-  const server = http.createServer((req, res) => {
+  const seen = new Map(); // per path, for the fake CDN cache
+  const handler = (req, res) => {
     const u = new URL(req.url, 'http://x');
     hits.push(u.pathname + u.search);
     const delay = Number(u.searchParams.get('delay') || 0);
@@ -27,6 +30,21 @@ export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow:
       case '/private/secret': return html(page('Secret'));
       case '/private/open': return html(page('Open'));
       case '/landing': return html(page('Landing on another host'));
+      case '/cdn': { // like a CDN: MISS first, HIT after; cache-busted requests go to the slower origin
+        const busted = [...u.searchParams.keys()].some((k) => k.startsWith('_pw'));
+        const n = busted ? 0 : (seen.get(u.pathname) || 0);
+        if (!busted) seen.set(u.pathname, n + 1);
+        return setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html', 'x-cache': n ? 'HIT' : 'MISS', age: n ? '30' : '0', 'cache-control': 'public, max-age=60' }); res.end(page('CDN')); }, busted ? 150 : 0);
+      }
+      case '/gz': { // large HTML, compressed when the client allows it
+        const body = page('Big', [], 'x'.repeat(20000));
+        if (/gzip/.test(req.headers['accept-encoding'] || '')) { res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'gzip' }); return res.end(zlib.gzipSync(body)); }
+        res.writeHead(200, { 'content-type': 'text/html' }); return res.end(body);
+      }
+      case '/plain-big': res.writeHead(200, { 'content-type': 'text/html' }); return res.end(page('Big', [], 'x'.repeat(20000)));
+      case '/r1': return go('/r2', 301);
+      case '/r2': return go('/r3', 302);
+      case '/r3': return go('/docs/a', 307);
       case '/data.json': res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}');
       case '/plain': res.writeHead(200, { 'content-type': 'text/plain' }); return res.end('hi');
       case '/broken': return html('nope', 500);
@@ -42,9 +60,10 @@ export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow:
         return html(page('Not found'), 404);
       }
     }
-  });
+  };
+  const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
   return new Promise((resolve) => server.listen(0, host, () => {
-    const origin = `http://${host}:${server.address().port}`;
+    const origin = `${tls ? 'https' : 'http'}://${host}:${server.address().port}`;
     resolve({ origin, hits, setRobots: (t) => { state.robots = t; }, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) });
   }));
 }

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { K6_TYPES } from '../presets.js';
@@ -146,6 +147,7 @@ export async function k6Version(k6Path) {
 }
 
 const vals = (m, k) => m?.[k]?.values || {};
+const count = (m, k) => vals(m, k).count ?? 0;
 const pickTrend = (v) => ({ min: v.min, med: v.med, avg: v.avg, p90: v['p(90)'], p95: v['p(95)'], p99: v['p(99)'], max: v.max });
 
 export function parseSummary(data) {
@@ -180,6 +182,31 @@ export function parseSummary(data) {
     thresholds,
     thresholdsPassed: thresholds.every((t) => t.ok),
     steps,
+    // Iterations k6 could not start (too few VUs or too little time): the target load was not reached.
+    droppedIterations: vals(m, 'dropped_iterations').count ?? 0,
+    cache: { hit: count(m, 'pw_cache_hit'), miss: count(m, 'pw_cache_miss'), unknown: count(m, 'pw_cache_unknown') },
+    statuses: { ok: count(m, 'pw_status_2xx'), redirect: count(m, 'pw_status_3xx'), forbidden: count(m, 'pw_status_403'), limited: count(m, 'pw_status_429'),
+      client: count(m, 'pw_status_4xx'), server: count(m, 'pw_status_5xx'), network: count(m, 'pw_status_network') },
+  };
+}
+
+/**
+ * Samples this computer's CPU while k6 runs. If the load generator is saturated, response times
+ * measure this machine rather than the site. Returns stop() -> { cpuAvg, cpuMax, samples, cores }.
+ */
+export function cpuSampler(everyMs = 5000) {
+  const snap = () => os.cpus().reduce((a, c) => { const t = Object.values(c.times).reduce((x, y) => x + y, 0); return { idle: a.idle + c.times.idle, total: a.total + t }; }, { idle: 0, total: 0 });
+  let prev = snap();
+  const busy = [];
+  const timer = setInterval(() => {
+    const cur = snap(), dt = cur.total - prev.total;
+    if (dt > 0) busy.push(Math.round((1 - (cur.idle - prev.idle) / dt) * 100));
+    prev = cur;
+  }, everyMs);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+    return { cpuAvg: busy.length ? Math.round(busy.reduce((a, b) => a + b, 0) / busy.length) : null, cpuMax: busy.length ? Math.max(...busy) : null, samples: busy.length, cores: os.cpus().length };
   };
 }
 
@@ -227,6 +254,7 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
     } catch (e) { resolve({ ok: false, error: `Could not start k6: ${e.message}` }); return; }
 
     trackChild(child.pid, true); // found and stopped on the next start if PerfWatch dies mid-test
+    const stopSampler = cpuSampler();
     let tail = '', stopping = false, done = false;
     const hardLimit = setTimeout(() => stop('Exceeded planned duration by more than 5 minutes'), (plan.seconds + 300) * 1000);
     let stopReason = null;
@@ -266,7 +294,7 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
       let error = err || null;
       if (!error && stopReason) error = stopReason;
       else if (!error && code !== 0 && code !== 99) error = `k6 exited with code ${code}: ${tail.trim().split('\n').slice(-2).join(' ')}`.slice(0, 400);
-      resolve({ ok: !!summary && !error, error, exitCode: code, summary });
+      resolve({ ok: !!summary && !error, error, exitCode: code, summary, generator: stopSampler() });
     }
   });
 }

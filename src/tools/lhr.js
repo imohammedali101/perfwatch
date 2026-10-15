@@ -52,6 +52,20 @@ export function extractIssues(lhr, limit = 10) {
   return out.sort((a, b) => b.weight - a.weight || a.score - b.score).slice(0, limit);
 }
 
+/**
+ * Where the browser spent its main-thread time, from data Lighthouse already collects:
+ * time by activity, the costliest scripts, and the longest tasks (what blocks taps and clicks).
+ */
+export function extractProfile(lhr) {
+  const items = (id) => lhr?.audits?.[id]?.details?.items || [];
+  const r = (x) => Math.round(x || 0);
+  return {
+    mainThread: items('mainthread-work-breakdown').map((i) => ({ label: i.groupLabel || i.group, ms: r(i.duration) })).filter((x) => x.ms > 0).sort((a, b) => b.ms - a.ms),
+    scripts: items('bootup-time').map((i) => ({ url: i.url, totalMs: r(i.total), scriptingMs: r(i.scripting) })).sort((a, b) => b.totalMs - a.totalMs).slice(0, 10),
+    longTasks: items('long-tasks').map((i) => ({ url: i.url, ms: r(i.duration) })).sort((a, b) => b.ms - a.ms).slice(0, 5),
+  };
+}
+
 export function runFailed(lhr) {
   if (!lhr) return 'No result returned';
   if (lhr.runtimeError?.code) return `${lhr.runtimeError.code}: ${lhr.runtimeError.message || ''}`.trim();

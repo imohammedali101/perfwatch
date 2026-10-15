@@ -36,6 +36,7 @@ export function normalizePlan(input = {}, settings) {
     regionLabel: input.regionLabel ? String(input.regionLabel).replace(/[^a-z0-9\-_]/gi, '').slice(0, 30) : null,
     psi: { enabled: !!input.psi?.enabled, strategies: strategies.length ? strategies : ['mobile'] },
     crux: { enabled: !!input.crux?.enabled },
+    probe: { enabled: input.probe?.enabled !== false }, // network path check; on unless switched off
     k6ProfileId: input.k6ProfileId ? Number(input.k6ProfileId) : null,
     crawl: normalizeCrawl(input.crawl, errors),
   };

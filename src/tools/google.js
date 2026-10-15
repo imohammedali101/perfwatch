@@ -1,6 +1,6 @@
 import { fetchWithTimeout, sleep } from '../util.js';
 import { addUsage, usage, get, run, now, parse } from '../db.js';
-import { extractMetrics, extractEnv, extractIssues, runFailed } from './lhr.js';
+import { extractMetrics, extractEnv, extractIssues, extractProfile, runFailed } from './lhr.js';
 
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 /** Waits between attempts (ms). Exported so tests can shorten them. */
@@ -71,6 +71,7 @@ export async function runPsi(url, strategy, apiKey, budget = Infinity) {
     metrics: { ...extractMetrics(lhr), field: psiField(json.loadingExperience), originField: psiField(json.originLoadingExperience) },
     env: extractEnv(lhr),
     issues: extractIssues(lhr),
+    profile: extractProfile(lhr),
   };
 }
 
