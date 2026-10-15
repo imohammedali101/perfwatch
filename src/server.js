@@ -308,11 +308,14 @@ const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 loopDelay.enable();
 
 // Resource use over time, for long-running (soak) checks. Authenticated, unlike /api/health.
-route('GET', '/api/diagnostics', () => {
+route('GET', '/api/diagnostics', ({ query }) => {
+  // ?gc=1 (only when started with --expose-gc, as the soak test does) collects garbage first, so the
+  // reading shows what is really retained rather than what is waiting to be freed.
+  const collected = query.gc === '1' && typeof globalThis.gc === 'function' ? (globalThis.gc(), true) : false;
   const dirSize = (d) => { let n = 0; try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); try { n += e.isDirectory() ? dirSize(p) : fs.statSync(p).size; } catch { /* vanished */ } } } catch { /* none */ } return n; };
   const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
   return {
-    at: now(), uptimeSec: Math.round(process.uptime()), memory: process.memoryUsage(), activeResources: process.getActiveResourcesInfo().length,
+    at: now(), uptimeSec: Math.round(process.uptime()), memory: process.memoryUsage(), collected, activeResources: process.getActiveResourcesInfo().length,
     // Since the previous call, so repeated sampling shows a trend rather than a lifetime total.
     eventLoopDelayMs: (() => { const v = { p50: +(loopDelay.percentile(50) / 1e6).toFixed(1), p99: +(loopDelay.percentile(99) / 1e6).toFixed(1), max: +(loopDelay.max / 1e6).toFixed(1) }; loopDelay.reset(); return v; })(),
     tmpBytes: dirSize(DIRS.tmp), tmpEntries: fs.readdirSync(DIRS.tmp).length, dbBytes: size(DB_PATH) + size(`${DB_PATH}-wal`), ...errorStats(),

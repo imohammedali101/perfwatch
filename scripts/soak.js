@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../test/helpers/server.js';
 import { startSite } from '../test/helpers/site.js';
+import { judgeMemory } from './soak-judge.js';
 
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
 const REAL = process.argv.includes('--real');
@@ -20,7 +21,8 @@ const OUT = path.resolve(arg('out', `soak-${REAL ? 'real' : 'fast'}-${new Date()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const site = await startSite();
-const srv = await startServer({ env: REAL ? { PERFWATCH_LH_CHILD: '' } : {} });
+// --expose-gc lets each sample also read memory after a forced collection (what is really retained).
+const srv = await startServer({ env: { NODE_OPTIONS: '--expose-gc', ...(REAL ? { PERFWATCH_LH_CHILD: '' } : {}) } });
 const urls = arg('url') ? [arg('url')] : REAL ? [`${site.origin}/docs/a`] : [`${site.origin}/?fake=ok`, `${site.origin}/docs/a?fake=ok&lcp=2400`];
 const plan = await srv.api('POST', '/api/plans', {
   name: 'soak', config: { urls, devices: ['moto-g-power'], networks: ['slow-4g'], runs: 3, warmup: true },
@@ -29,7 +31,7 @@ const plan = await srv.api('POST', '/api/plans', {
 if (plan.status !== 200) throw new Error(`Could not create the plan: ${plan.text}`);
 console.log(`Soak (${REAL ? 'real Chrome, 15-minute schedule' : 'accelerated, fake Lighthouse'}) for ${HOURS} h, sampling every ${SAMPLE_SEC} s.\nData: ${srv.dataDir}\nCSV:  ${OUT}`);
 
-const cols = ['minute', 'batches_done', 'batches_failed', 'rss_mb', 'heap_mb', 'active_resources', 'tmp_entries', 'tmp_mb', 'db_mb', 'errors_24h', 'loop_p99_ms'];
+const cols = ['minute', 'batches_done', 'batches_failed', 'rss_mb', 'heap_total_mb', 'heap_mb', 'retained_mb', 'external_mb', 'active_resources', 'tmp_entries', 'tmp_mb', 'db_mb', 'errors_24h', 'loop_p99_ms'];
 fs.writeFileSync(OUT, cols.join(',') + '\n');
 const rows = [];
 const t0 = Date.now(), end = t0 + HOURS * 3600e3;
@@ -43,11 +45,13 @@ while (Date.now() < end) {
   if (Date.now() >= nextSample) {
     nextSample += SAMPLE_SEC * 1000;
     const d = (await srv.api('GET', '/api/diagnostics')).json;
+    const g = (await srv.api('GET', '/api/diagnostics?gc=1')).json; // after garbage collection
     const batches = (await srv.api('GET', '/api/batches?limit=500')).json; // newest 500 are enough for counts in a window
     const done = Number(srv.output().match(/Finished: \w+/g)?.length || 0);
     const row = {
       minute: Math.round((Date.now() - t0) / 60000), batches_done: done, batches_failed: batches.filter((b) => ['failed', 'interrupted'].includes(b.status)).length,
-      rss_mb: +(d.memory.rss / 1048576).toFixed(1), heap_mb: +(d.memory.heapUsed / 1048576).toFixed(1), active_resources: d.activeResources,
+      rss_mb: +(d.memory.rss / 1048576).toFixed(1), heap_total_mb: +(d.memory.heapTotal / 1048576).toFixed(1), heap_mb: +(d.memory.heapUsed / 1048576).toFixed(1),
+      retained_mb: +((g.memory.heapUsed + g.memory.external) / 1048576).toFixed(1), external_mb: +(g.memory.external / 1048576).toFixed(1), active_resources: d.activeResources,
       tmp_entries: d.tmpEntries, tmp_mb: +(d.tmpBytes / 1048576).toFixed(2), db_mb: +(d.dbBytes / 1048576).toFixed(2), errors_24h: d.errors24h, loop_p99_ms: d.eventLoopDelayMs.p99,
     };
     rows.push(row);
@@ -65,15 +69,7 @@ const tmpLeft = fs.readdirSync(path.join(srv.dataDir, 'tmp')).filter((n) => n.st
 await srv.stop();
 await site.close();
 
-const half = rows.slice(Math.floor(rows.length / 2));
-// Least-squares slope per hour over the second half, relative to the mean.
-const slopePerHour = (key) => {
-  const xs = half.map((r) => r.minute / 60), ys = half.map((r) => r[key]);
-  const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
-  const s = xs.reduce((a, x, i) => a + (x - mx) * (ys[i] - my), 0) / (xs.reduce((a, x) => a + (x - mx) ** 2, 0) || 1);
-  return { abs: s, rel: my ? s / my : 0 };
-};
-const fails = [];
+const fails = [], notes = [];
 const inconclusive = rows.length < 12 || (rows.at(-1)?.minute ?? 0) < 30;
 if (inconclusive) {
   console.log(`
@@ -81,9 +77,9 @@ INCONCLUSIVE: ${rows.length} samples over ${rows.at(-1)?.minute ?? 0} min. Run a
   process.exit(2);
 }
 {
-  const rss = slopePerHour('rss_mb'), heap = slopePerHour('heap_mb');
-  if (rss.rel > 0.01) fails.push(`memory (RSS) still growing ${(rss.rel * 100).toFixed(2)}%/h in the second half`);
-  if (heap.rel > 0.01) fails.push(`JS heap still growing ${(heap.rel * 100).toFixed(2)}%/h in the second half`);
+  const mem = judgeMemory(rows);
+  fails.push(...mem.fails);
+  notes.push(...mem.notes);
   // Open handles swing with whatever the in-flight batch is doing, so a trend line is mostly noise.
   // A leak raises the floor: the minimum in the last quarter must not exceed the second quarter's.
   const q = Math.floor(rows.length / 4);
@@ -100,4 +96,5 @@ INCONCLUSIVE: ${rows.length} samples over ${rows.at(-1)?.minute ?? 0} min. Run a
 if (rows.some((r) => r.errors_24h > 0)) fails.push(`errors were logged (max ${Math.max(...rows.map((r) => r.errors_24h))} in 24 h); see the server output`);
 if (tmpLeft.length) fails.push(`left behind in tmp: ${tmpLeft.join(', ')}`);
 console.log(`\nBatches finished: ${rows.at(-1)?.batches_done ?? 0}. ${fails.length ? `FAIL:\n- ${fails.join('\n- ')}` : 'PASS: memory, handles, temp files and database growth are flat and no errors were logged.'}`);
+for (const n of notes) console.log(`Note: ${n}`);
 process.exit(fails.length ? 1 : 0);
