@@ -76,3 +76,14 @@ test('killing PerfWatch during a load test does not leave k6 running', async (t)
     await site.close();
   }
 });
+
+test('Stop pressed the moment a load test starts is not lost', async () => {
+  process.env.FAKE_K6_SECONDS = '60';
+  const control = {};
+  const t0 = Date.now();
+  const done = runK6({ plan, k6Path: process.execPath, workDir: workDir(), control });
+  control.kill(); // before k6 has even been started
+  const r = await done;
+  assert.equal(r.error, 'Stopped by user');
+  assert.ok(Date.now() - t0 < 25000, `load test kept running for ${Date.now() - t0} ms after Stop`);
+});

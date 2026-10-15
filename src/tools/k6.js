@@ -205,8 +205,12 @@ async function stopViaApi(address) {
 
 /** Runs k6. Resolves { ok, error, exitCode, summary }. Never rejects. */
 export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = () => {}, onLine = () => {} }) {
+  // A Stop can arrive while the port is being chosen, before k6 exists; remember it.
+  let stopEarly = false;
+  control.kill = () => { stopEarly = true; };
   let address = null;
   try { address = `127.0.0.1:${await freePort()}`; } catch { /* no API: stop falls back to signals */ }
+  if (stopEarly) return { ok: false, error: 'Stopped by user', exitCode: null, summary: null };
   return new Promise((resolve) => {
     fs.mkdirSync(workDir, { recursive: true });
     const cfgPath = path.join(workDir, 'k6-config.json');
@@ -234,6 +238,7 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
       setTimeout(() => { if (!done) killTree(child.pid); }, asked || process.platform !== 'win32' ? 20000 : 0);
     }
     control.kill = () => stop('Stopped by user');
+    if (stopEarly) stop('Stopped by user');
 
     const handle = (buf) => {
       const text = buf.toString();

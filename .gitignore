@@ -3,3 +3,4 @@ data/
 *.db
 perfwatch-bundle*.json
 test-results/
+soak-results/
