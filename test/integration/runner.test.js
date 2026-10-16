@@ -185,6 +185,10 @@ test('restart recovery: running batches become interrupted and leftover Chrome a
   const k6orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)', 'run', path.join('src', 'tools', 'k6-script.js')], { stdio: 'ignore', windowsHide: true });
   const stranger = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], { stdio: 'ignore', windowsHide: true });
   fs.writeFileSync(path.join(DIRS.tmp, 'chrome-pids.json'), JSON.stringify([orphan.pid, k6orphan.pid, stranger.pid]));
+  // What a killed run leaves in tmp: its job file and a load test's work folder.
+  fs.writeFileSync(path.join(DIRS.tmp, 'job-123-abc.json'), '{}');
+  fs.mkdirSync(path.join(DIRS.tmp, 'k6-77'), { recursive: true });
+  fs.writeFileSync(path.join(DIRS.tmp, 'keep-me.txt'), 'x');
   await sleep(300);
   try {
     recoverOnStartup();
@@ -193,6 +197,8 @@ test('restart recovery: running batches become interrupted and leftover Chrome a
     await sleep(500);
     assert.equal(isAlive(orphan.pid), false, 'orphaned Chrome should be killed');
     assert.equal(isAlive(k6orphan.pid), false, 'an orphaned k6 load test should be killed');
+    assert.deepEqual(['job-123-abc.json', 'k6-77'].filter((n) => fs.existsSync(path.join(DIRS.tmp, n))), [], 'leftovers of the killed run should be removed');
+    assert.ok(fs.existsSync(path.join(DIRS.tmp, 'keep-me.txt')), 'unrelated files must stay');
     assert.equal(isAlive(stranger.pid), true, 'a process without our profile folder must never be killed');
   } finally { orphan.kill('SIGKILL'); k6orphan.kill('SIGKILL'); stranger.kill('SIGKILL'); }
 });
@@ -208,4 +214,42 @@ test('the network path check runs once per page and lands in the report', async 
   assert.match(buildReport('batch', id).markdown, /### 3e\. Network path[\s\S]*\| 3 \(/);
   const off = await runPlan({ urls: [u('fake=ok')], runs: 1, probe: { enabled: false } });
   assert.equal(steps(off, 'probe').length, 0);
+});
+
+test('a load test against a host that does not answer is refused before it starts', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const fake = pathToFileURL(path.join(import.meta.dirname, '..', 'helpers', 'fake-k6.mjs')).href;
+  const saved = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `${saved || ''} --import=${fake}`.trim(); // "k6" = node with the stand-in loaded
+  writeLocalConfig({ k6Path: process.execPath });
+  try {
+    const mk = (journey) => Number(run("INSERT INTO k6_profiles(name, config, created_at, updated_at) VALUES ('p', ?, ?, ?)", JSON.stringify({ type: 'smoke', permission: true, journey }), now(), now()).lastInsertRowid);
+    const dead = await (async () => { const id = queueLoad(mk([{ name: 'D', url: 'http://127.0.0.1:1/' }])); await runBatchById(id); return id; })();
+    const [st] = steps(dead, 'k6');
+    assert.equal(st.status, 'skipped');
+    assert.match(st.reason, /Nothing answers at 127.0.0.1:1/);
+    // A page that answers with an error status is a reachable host: a 404 may be exactly what a step expects.
+    process.env.FAKE_K6_SECONDS = '1';
+    const ok = queueLoad(mk([{ name: 'M', url: `${site.origin}/nope`, expectStatus: 404 }]));
+    await runBatchById(ok);
+    assert.notEqual(steps(ok, 'k6')[0].status, 'skipped');
+  } finally { process.env.NODE_OPTIONS = saved; if (saved === undefined) delete process.env.NODE_OPTIONS; }
+});
+
+test('a host that stops answering mid-batch is not retried for every remaining run and page', async () => {
+  const mine = await startSite(); // its own site, so it can be shut down
+  const slowFail = (p) => `${mine.origin}${p}?fake=fail&slow=1500`;
+  const id = queuePlan(plan({ urls: [slowFail('/'), slowFail('/about'), slowFail('/docs/a')], runs: 3 }), 'manual');
+  const done = runBatchById(id);
+  await sleep(700); // pre-flight has passed and the first audit is in flight
+  await mine.close();
+  const t0 = Date.now();
+  await done;
+  const attempts = all("SELECT COUNT(*) AS n FROM measurements WHERE batch_id = ? AND tool = 'lighthouse'", id)[0].n;
+  const [first, ...others] = steps(id, 'lighthouse');
+  assert.equal(attempts, 1, `${attempts} attempts were made against a dead host`);
+  assert.match(first.reason, /stopped answering/);
+  assert.ok(others.every((s) => s.status === 'skipped' && /stopped answering/.test(s.reason)), others.map((s) => `${s.status}: ${s.reason}`).join(' | '));
+  assert.equal(batch(id).status, 'failed');
+  assert.ok(Date.now() - t0 < 15000, 'the batch should end quickly');
 });

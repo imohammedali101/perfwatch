@@ -7,7 +7,7 @@ const page = (title, links = [], extra = '') => `<!doctype html><html><head><met
 <body><h1>${title}</h1>${links.map((l) => `<a href="${l}">${l}</a>`).join(' ')}${extra}</body></html>`;
 
 /** Starts the site on a free port. `other`: another origin for cross-host redirects. `tls`: { key, cert } serves HTTPS. */
-export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow: /private/open\n', other = null, host = '127.0.0.1', tls = null } = {}) {
+export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow: /private/open\n', other = null, host = '127.0.0.1', tls = null, port = 0 } = {}) {
   const hits = [];
   const state = { robots };
   const seen = new Map(); // per path, for the fake CDN cache
@@ -62,8 +62,8 @@ export function startSite({ robots = 'User-agent: *\nDisallow: /private/\nAllow:
     }
   };
   const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
-  return new Promise((resolve) => server.listen(0, host, () => {
+  return new Promise((resolve) => server.listen(port, host, () => {
     const origin = `${tls ? 'https' : 'http'}://${host}:${server.address().port}`;
-    resolve({ origin, hits, setRobots: (t) => { state.robots = t; }, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) });
+    resolve({ origin, port: server.address().port, hits, setRobots: (t) => { state.robots = t; }, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) });
   }));
 }

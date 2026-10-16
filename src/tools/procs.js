@@ -40,7 +40,7 @@ export function commandLines(pids) {
   return out;
 }
 
-/** Kills Chrome and k6 processes left behind by a crash, and removes leftover Chrome profiles. */
+/** Kills Chrome and k6 processes left behind by a crash, and removes what the killed runs left in tmp. */
 export function cleanupOrphans(logFn = () => {}) {
   let pids = [];
   try { pids = JSON.parse(fs.readFileSync(PID_FILE, 'utf8')); } catch { pids = []; }
@@ -52,6 +52,7 @@ export function cleanupOrphans(logFn = () => {}) {
   }
   try { fs.writeFileSync(PID_FILE, '[]'); } catch { /* ignore */ }
   for (const name of fs.readdirSync(DIRS.tmp)) {
-    if (name.startsWith('perfwatch-chrome-')) safeRmSync(path.join(DIRS.tmp, name));
+    // Chrome profiles, their job files and load-test work folders. Safe at start-up: nothing is running yet.
+    if (/^(perfwatch-chrome-|job-.*\.json$|k6-\d+$)/.test(name)) safeRmSync(path.join(DIRS.tmp, name));
   }
 }

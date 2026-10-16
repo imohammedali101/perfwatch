@@ -11,7 +11,7 @@ import { cleanupOrphans } from './tools/procs.js';
 import { runPsi, getCrux } from './tools/google.js';
 import { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult } from './tools/k6.js';
 import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
-import { safeRmSync } from './util.js';
+import { safeRmSync, fetchWithTimeout } from './util.js';
 import { crawl } from './tools/crawl.js';
 import { probeUrl } from './tools/probe.js';
 
@@ -220,6 +220,7 @@ async function runBatch(b) {
   if (k6cfg) steps.k6 = addStep(id, seq++, 'k6', `Load test (k6): ${k6cfg.name}`, { region: 'local' });
 
   const skip = (st, reason) => markStep(st.id, 'skipped', { reason });
+  const down = new Map(); // origin -> why: hosts that stopped answering during this batch (circuit breaker)
   const allSteps = () => [...steps.probe, ...steps.crux, ...steps.psi, ...steps.regions.flatMap((r) => [r.connect, ...r.lh].filter(Boolean)), steps.k6].filter(Boolean);
 
   // ---------- pre-flight ----------
@@ -236,7 +237,7 @@ async function runBatch(b) {
   const lhSteps = steps.regions.flatMap((r) => r.lh);
   if (!fatal && lhSteps.length) {
     const chromeOk = s.chromePath ? fs.existsSync(s.chromePath) : Launcher.getInstallations().length > 0;
-    if (!chromeOk) { for (const x of lhSteps) skip(x, 'Chrome was not found. Install Chrome or set its path in Settings.'); notes.push('Chrome not found: Lighthouse skipped'); }
+    if (!chromeOk) { for (const x of lhSteps) skip(x, 'Chrome was not found. Install Chrome, or set chromePath in local-config.json.'); notes.push('Chrome not found: Lighthouse skipped'); }
   }
   const urls = plan ? plan.urls : [];
   for (const url of urls) {
@@ -258,12 +259,21 @@ async function runBatch(b) {
   let k6Plan = null;
   if (!fatal && steps.k6) {
     const ver = await k6Version(s.k6Path);
-    if (!ver) { skip(steps.k6, 'k6 was not found. Install k6 or set its path in Settings.'); notes.push('k6 not found'); }
+    if (!ver) { skip(steps.k6, 'k6 was not found. Install k6, or set k6Path in local-config.json.'); notes.push('k6 not found'); }
     else {
       env.k6 = ver;
       const built = buildPlan(normalizeProfile(k6cfg.profile), s);
       if (built.errors.length) { skip(steps.k6, built.errors.join(' ')); notes.push('Load test blocked by safety limits'); }
-      else k6Plan = built.plan;
+      else {
+        // A load test against a host that is not answering only burns CPU (measured: 13,000 failed requests a second
+        // for the whole test). Any HTTP answer counts, even a 404 a step expects; only "nothing answers" is refused.
+        const dead = [];
+        for (const u of [...new Set(k6cfg.profile.journey.map((x) => x.url))].slice(0, 10)) {
+          try { await fetchWithTimeout(u, { method: 'GET', redirect: 'manual', headers: { 'user-agent': 'PerfWatch-preflight' } }, 10000); } catch (e) { dead.push(`${shortUrl(u)} (${e.cause?.code || e.message})`); }
+        }
+        if (dead.length) { skip(steps.k6, `Nothing answers at ${dead.join(', ')}, so the load test was not started.`); notes.push('Load test target not reachable'); }
+        else k6Plan = built.plan;
+      }
     }
   }
   if (plan?.regions.some((r) => r !== 'local')) {
@@ -369,7 +379,10 @@ async function runBatch(b) {
       for (const st of reg.lh) {
         if (stopIfCancelled()) break;
         if (!pending(st)) continue;
-        await runLighthouseStep(id, st, plan, s, L);
+        const origin = originOf(st.url);
+        if (down.has(origin)) { skip(st, down.get(origin)); continue; }
+        const r = await runLighthouseStep(id, st, plan, s, L);
+        if (r.down) { down.set(origin, r.down); L(`${origin} stopped answering; its remaining pages in this batch are skipped`, 'warn'); }
       }
     } finally {
       if (reg.region && !reg.region.missing) {
@@ -407,11 +420,14 @@ async function runBatch(b) {
   return finishBatch(id);
 }
 
+const originOf = (u) => { try { return new URL(u).origin; } catch { return u; } };
+
+/** Runs every run of one test. Resolves { down } when the host stopped answering, so the caller can skip its other pages. */
 async function runLighthouseStep(id, st, plan, s, L) {
   const total = plan.runs + (plan.warmup ? 1 : 0);
   markStep(st.id, 'running', { runs_total: total });
-  let okRuns = 0, failedRuns = 0;
-  for (let i = 0; i < total; i++) {
+  let okRuns = 0, failedRuns = 0, down = null;
+  for (let i = 0; i < total && !down; i++) {
     if (ctx.cancelled) break;
     const warm = plan.warmup && i === 0;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -425,12 +441,17 @@ async function runLighthouseStep(id, st, plan, s, L) {
       if (r.ok) { if (!warm) okRuns++; break; }
       L(`Run ${i + 1}/${total} failed${attempt ? ' again' : ', retrying once'}: ${r.error}`, 'warn');
       if (ctx.cancelled) break;
+      // Each failed audit of a dead host costs 20 s or more (150 s if it black-holes), and every page, run and retry
+      // would repeat it. Check whether the host still answers before spending more.
+      const reach = await checkReachable(st.url);
+      if (!reach.ok) { down = `Page stopped answering during the batch (${reach.reason}); remaining runs skipped`; break; }
       if (attempt === 1 && !warm) failedRuns++;
     }
     run('UPDATE steps SET runs_done = ?, runs_failed = ? WHERE id = ?', okRuns, failedRuns, st.id);
   }
   const status = ctx.cancelled ? 'cancelled' : okRuns === plan.runs ? 'done' : okRuns > 0 ? 'partial' : 'failed';
-  markStep(st.id, status, { runs_done: okRuns, runs_failed: failedRuns, reason: failedRuns ? `${failedRuns} run(s) failed after a retry` : null });
+  markStep(st.id, status, { runs_done: okRuns, runs_failed: failedRuns, reason: down || (failedRuns ? `${failedRuns} run(s) failed after a retry` : null) });
+  return { down };
 }
 
 function finishBatch(id, error = null) {
