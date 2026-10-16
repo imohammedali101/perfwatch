@@ -4,3 +4,4 @@ data/
 perfwatch-bundle*.json
 test-results/
 soak-results/
+campaign-results/

@@ -102,7 +102,7 @@ if (want('D')) {
     await site.close(); // the site disappears while the first page is being audited
     await finished(srv, id);
     const b = await status(srv, id);
-    const reasons = b.stepList.filter((s) => s.tool === 'lighthouse').map((s) => `${s.status}${s.reason ? ` (${s.reason.slice(0, 60)})` : ''}`);
+    const reasons = b.stepList.filter((s) => s.tool === 'lighthouse').map((s) => `${s.status}${s.reason ? ` (${s.reason.slice(0, 110)})` : ''}`);
     check('the batch ends with a clear status instead of hanging', ['partial', 'failed'].includes(b.batch.status), `${b.batch.status}; ${reasons.join('; ')}`);
     check('no PerfWatch Chrome left behind', (await waitFor(() => chromeProcs() === 0, 15000)) != null, `${chromeProcs()} processes`);
     site = await startSite({ port });
