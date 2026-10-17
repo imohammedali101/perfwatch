@@ -19,7 +19,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../test/helpers/server.js';
 import { startSite } from '../test/helpers/site.js';
-import { judgeMemory } from './soak-judge.js';
+import { judgeMemory, judgeDashboard } from './soak-judge.js';
 import { chromeProcs } from './proc-util.js';
 
 const flag = (k) => process.argv.includes(`--${k}`);
@@ -166,17 +166,7 @@ if (!inconclusive) {
   const mid = rows[Math.floor(rows.length / 2)];
   const early = perBatch(rows[0], mid), late = perBatch(mid, rows.at(-1));
   if (early > 0 && late > early * 2) fails.push(`database grows faster per batch over time (${early.toFixed(3)} → ${late.toFixed(3)} MB/batch)`);
-  if (dash) {
-    const h = rows.map((r) => r.dash_heap_mb), second = h.slice(Math.floor(h.length / 2));
-    const grow = median(second.slice(-Math.ceil(second.length / 3))) - median(second.slice(0, Math.ceil(second.length / 3)));
-    if (grow > Math.max(3, 0.1 * median(h))) fails.push(`the open dashboard's JS heap keeps growing (+${grow.toFixed(1)} MB within the second half)`);
-    // The page's size swings with what is on screen (an idle panel is small, a running batch's step list is
-    // large), so judge the floor, as for handles: a leak raises it.
-    const nodes = rows.map((r) => r.dash_nodes), nq = Math.floor(nodes.length / 4);
-    const nodeFloorMid = Math.min(...nodes.slice(nq, 2 * nq)), nodeFloorEnd = Math.min(...nodes.slice(3 * nq));
-    if (nodeFloorEnd > nodeFloorMid * 1.25 + 50) fails.push(`the open dashboard's DOM keeps growing (lowest size ${nodeFloorMid} → ${nodeFloorEnd} nodes)`);
-    if (dashErrors.length) fails.push(`the open dashboard logged ${dashErrors.length} console error(s): ${dashErrors[0]}`);
-  }
+  if (dash) { fails.push(...judgeDashboard(rows).fails); if (dashErrors.length && !fails.some((f) => /console error/.test(f))) fails.push(`the open dashboard logged ${dashErrors.length} console error(s): ${dashErrors[0]}`); }
 }
 if (rows.some((r) => r.errors_24h > 0)) fails.push(`errors were logged (max ${Math.max(...rows.map((r) => r.errors_24h))} in 24 h); see the server output`);
 if (tmpLeft.length) fails.push(`left behind in tmp: ${tmpLeft.join(', ')}`);

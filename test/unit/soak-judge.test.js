@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { theilSenPerHour, judgeMemory } from '../../scripts/soak-judge.js';
+import { theilSenPerHour, judgeMemory, judgeDashboard } from '../../scripts/soak-judge.js';
 
 // A real 6-hour run (5,212 batches): memory stepped up 6.9 MB at minute 197 and was flat before and after.
 const [head, ...lines] = fs.readFileSync(new URL('../fixtures/soak-6h.csv', import.meta.url), 'utf8').trim().split('\n');
@@ -15,8 +15,8 @@ test('the real run, with its one-off step, passes and the step is reported as a 
 });
 
 test('the same run with a steady 1.5%/h leak added is caught', () => {
-  const leaky = real.map((r) => ({ ...r, rss_mb: r.rss_mb + (r.minute / 60) * 1.3 })); // 1.3 MB/h on ~85 MB
-  assert.match(judgeMemory(leaky).fails.join(), /RSS\) keeps climbing: 1\.\d+%\/h/);
+  const leaky = real.map((r) => ({ ...r, rss_mb: r.rss_mb + (r.minute / 60) * 3 })); // 3 MB/h on ~85 MB: 9 MB over the judged half
+  assert.match(judgeMemory(leaky).fails.join(), /RSS\) keeps climbing: 3\.\d+%\/h \(3\.00 MB\/h, 9\.0 MB in total\)/);
 });
 
 test('a leak is caught even when it only starts late in the run', () => {
@@ -25,7 +25,7 @@ test('a leak is caught even when it only starts late in the run', () => {
 });
 
 test('a staircase that keeps stepping up (a slow leak in chunks) is caught', () => {
-  const stairs = real.map((r) => ({ ...r, rss_mb: 80 + Math.floor(r.minute / 20) * 0.6 })); // +0.6 MB every 20 min = 1.8 MB/h
+  const stairs = real.map((r) => ({ ...r, rss_mb: 80 + Math.floor(r.minute / 20) * 1 })); // +1 MB every 20 min = 3 MB/h
   assert.ok(judgeMemory(stairs).fails.length > 0);
 });
 
@@ -44,7 +44,7 @@ test('a step in the middle of the window is not growth, but a leak after the ste
   const series = (f) => Array.from({ length: 360 }, (_, i) => ({ minute: i, rss_mb: f(i) }));
   assert.deepEqual(judgeMemory(series((i) => (i < 270 ? 80 : 90))).fails, []); // 270 = middle of the second half
   assert.deepEqual(judgeMemory(series((i) => (i < 180 ? 80 : 90) + (i % 7) * 0.1)).fails, []);
-  assert.ok(judgeMemory(series((i) => (i < 270 ? 80 : 90 + (i - 270) / 30))).fails.length > 0); // +2 MB/h after the step
+  assert.ok(judgeMemory(series((i) => (i < 270 ? 80 : 90 + (i - 270) / 10))).fails.length > 0); // +6 MB/h after the step
 });
 
 // The real 1-hour endurance run from the campaign (real Chrome): retained memory drifted +0.38 MB/h on a 16 MB base.
@@ -65,4 +65,32 @@ test('the same real run with a genuine leak added is still caught', () => {
   // A slow leak is caught once the run is long enough for it to add up: 0.4 MB/h over 12 hours.
   const slow = Array.from({ length: 720 }, (_, i) => ({ minute: i, rss_mb: 80, retained_mb: 16 + (i / 60) * 0.4 }));
   assert.match(judgeMemory(slow).fails.join(), /retained memory/);
+});
+
+const csv = (name) => { const [h, ...l] = fs.readFileSync(new URL('../fixtures/' + name, import.meta.url), 'utf8').trim().split(String.fromCharCode(10)); const c = h.split(','); return l.map((x) => Object.fromEntries(x.split(',').map((v, i) => [c[i], Number(v)]))); };
+
+test('the real 2-hour run on a busy laptop: process memory moved 1.1 MB while retained memory was flat, which is not growth', () => {
+  assert.deepEqual(judgeMemory(csv('endurance-2h.csv')).fails, []);
+});
+
+test('process memory needs a larger rise than retained memory before it counts (the operating system moves it by several MB)', () => {
+  const series = (slope, key) => Array.from({ length: 240 }, (_, i) => ({ minute: i, rss_mb: 80, retained_mb: 16, heap_mb: 12, [key]: (key === 'rss_mb' ? 80 : 16) + (i / 60) * slope }));
+  assert.deepEqual(judgeMemory(series(1.2, 'rss_mb')).fails, []); // 2.4 MB over the judged 2 hours
+  assert.ok(judgeMemory(series(3, 'rss_mb')).fails.length > 0); // 6 MB
+  assert.ok(judgeMemory(series(0.6, 'retained_mb')).fails.length > 0); // 1.2 MB of retained memory counts
+});
+
+test('the real hour with the dashboard open: its size swings from 170 to 3,000 nodes with no growth, so it passes', () => {
+  const rows = csv('soak-dashboard-1h.csv');
+  assert.ok(Math.min(...rows.map((r) => r.dash_nodes)) < 600 && Math.max(...rows.map((r) => r.dash_nodes)) > 2500, 'the recording really swings');
+  assert.deepEqual(judgeDashboard(rows).fails, []);
+});
+
+test('a dashboard that really leaks (growing ceiling, listeners or heap) is caught', () => {
+  const rows = csv('soak-dashboard-1h.csv');
+  const grow = (f) => rows.map((r, i) => f({ ...r }, i / rows.length));
+  assert.match(judgeDashboard(grow((r, x) => ({ ...r, dash_nodes: r.dash_nodes + x * 4000 }))).fails.join(), /DOM keeps growing/);
+  assert.match(judgeDashboard(grow((r, x) => ({ ...r, dash_listeners: r.dash_listeners + Math.round(x * 40) }))).fails.join(), /event listeners/);
+  assert.match(judgeDashboard(grow((r, x) => ({ ...r, dash_heap_mb: r.dash_heap_mb + x * 20 }))).fails.join(), /JS heap keeps growing/);
+  assert.match(judgeDashboard(rows.map((r, i) => (i === rows.length - 1 ? { ...r, dash_errors: 2 } : r))).fails.join(), /2 console error/);
 });

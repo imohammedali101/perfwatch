@@ -31,7 +31,9 @@ const LIMIT = 0.01; // 1 % per hour
 // Memory readings have noise of a few hundred KB, and a young process is still compiling code and filling bounded caches
 // (a heap-snapshot comparison of 30 minutes of real audits found a heap that shrank by 369 KB while the soak's
 // retained-memory reading drifted +0.38 MB/h). A trend only counts once it adds up to more than this.
-const NOISE_FLOOR_MB = 1;
+// Process memory (RSS) is what the operating system reports and moves by several MB with the machine's other work
+// (a 1.1 MB rise in two hours of a busy laptop's run, while retained memory stayed flat), so it gets a larger floor.
+const NOISE_FLOOR_MB = { rss_mb: 5, retained_mb: 1, heap_mb: 1 };
 const MIN_SPAN_MIN = 60; // a trend over less than an hour is indistinguishable from noise
 
 /**
@@ -60,9 +62,9 @@ export function judgeMemory(rows) {
   const check = (key, label) => {
     if (!rows.some((r) => r[key] != null)) return null;
     const t = trendIgnoringStep(half, key);
-    const hours = (half.at(-1).minute - half[0].minute) / 60, total = t.abs * hours;
-    if (t.rel > LIMIT && total >= NOISE_FLOOR_MB) fails.push(`${label} keeps climbing: ${(t.rel * 100).toFixed(2)}%/h (${t.abs.toFixed(2)} MB/h, ${total.toFixed(1)} MB in total) over the second half`);
-    else if (t.rel > LIMIT) notes.push(`${label} drifted ${t.abs.toFixed(2)} MB/h, which adds up to only ${total.toFixed(2)} MB over the second half: below the ${NOISE_FLOOR_MB} MB noise floor, so not judged. A run of ${Math.ceil(NOISE_FLOOR_MB / t.abs)} hours or more would show whether it continues.`);
+    const hours = (half.at(-1).minute - half[0].minute) / 60, total = t.abs * hours, floor = NOISE_FLOOR_MB[key];
+    if (t.rel > LIMIT && total >= floor) fails.push(`${label} keeps climbing: ${(t.rel * 100).toFixed(2)}%/h (${t.abs.toFixed(2)} MB/h, ${total.toFixed(1)} MB in total) over the second half`);
+    else if (t.rel > LIMIT) notes.push(`${label} drifted ${t.abs.toFixed(2)} MB/h, which adds up to only ${total.toFixed(2)} MB over the second half: below the ${floor} MB noise floor, so not judged. A run of ${Math.ceil(floor / t.abs)} hours or more would show whether it continues.`);
     return t;
   };
   const rss = check('rss_mb', 'process memory (RSS)');
@@ -72,4 +74,29 @@ export function judgeMemory(rows) {
     notes.push(`process memory stepped up ${rss.step.mb.toFixed(1)} MB at minute ${rss.step.minute}, then stayed level (${rss.abs.toFixed(2)} MB/h worst side). A one-off step, not growth.`);
   }
   return { fails, notes };
+}
+
+/**
+ * The dashboard left open in a browser. Its size swings with what is on screen (an idle panel is small, a running
+ * batch's step list is large: 170 to 3,000 DOM nodes in one hour, with no growth), so the page is judged by its
+ * highest points, which a leak raises, and by its JS heap and event-listener count.
+ */
+export function judgeDashboard(rows) {
+  const fails = [];
+  const n = rows.length, q = Math.floor(n / 4);
+  if (n < 12 || rows.some((r) => r.dash_nodes == null)) return { fails };
+  const peak = (key, part) => Math.max(...part.map((r) => r[key]));
+  const mid = rows.slice(q, 2 * q), end = rows.slice(3 * q);
+  const nodesMid = peak('dash_nodes', mid), nodesEnd = peak('dash_nodes', end);
+  if (nodesEnd > nodesMid * 1.25 + 200) fails.push(`the open dashboard's DOM keeps growing (its largest size ${nodesMid} → ${nodesEnd} nodes)`);
+  const listenersMid = peak('dash_listeners', mid), listenersEnd = peak('dash_listeners', end);
+  if (listenersEnd > listenersMid + 5) fails.push(`the open dashboard keeps adding event listeners (${listenersMid} → ${listenersEnd})`);
+  const med = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+  const heap = rows.map((r) => r.dash_heap_mb), second = heap.slice(Math.floor(n / 2));
+  const third = Math.ceil(second.length / 3);
+  const grow = med(second.slice(-third)) - med(second.slice(0, third));
+  if (grow > Math.max(3, 0.1 * med(heap))) fails.push(`the open dashboard's JS heap keeps growing (+${grow.toFixed(1)} MB within the second half)`);
+  const errors = rows.at(-1).dash_errors;
+  if (errors) fails.push(`the open dashboard logged ${errors} console error(s)`);
+  return { fails };
 }
