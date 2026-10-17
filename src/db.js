@@ -20,7 +20,7 @@ PRAGMA busy_timeout = 5000;`);
 
 // The CREATE statements below are the version 1 schema and never change. Later versions are
 // reached through MIGRATIONS, so new and old databases end up identical.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -97,6 +97,14 @@ const MIGRATIONS = [
       for (const r of rows) { try { moved[r.key] = JSON.parse(r.value); } catch { /* skip */ } }
       if (Object.keys(moved).length && !fs.existsSync(LOCAL_CONFIG_PATH)) writeLocalConfig(moved);
       db.exec(`DELETE FROM settings WHERE key IN ('chromePath', 'k6Path', 'regions')`);
+    },
+  },
+  {
+    version: 3,
+    name: 'Index measurements by tool and time, so a period is a range scan instead of a scan of all history',
+    up() {
+      // Covering for the Results page filters and its option list. Measured on a year of 15-minute batches (280,000 rows).
+      db.exec('CREATE INDEX IF NOT EXISTS idx_meas_tool_time ON measurements(tool, created_at, url, device, network, region)');
     },
   },
 ];

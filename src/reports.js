@@ -33,6 +33,20 @@ function hydrate(rows) {
 }
 
 // ---------- data collection ----------
+// A report holds every run of its scope in memory. A period can hold hundreds of thousands of runs, so a scope above
+// this size is refused with an explanation rather than run the server out of memory (measured: 90 days of 15-minute
+// batches is 400 MB and 1.9 s; a year is several GB).
+export const REPORT_MAX_RUNS = Number(process.env.PERFWATCH_REPORT_MAX_RUNS) || 60000;
+
+/** The batches a report covers, as a subquery (a long list of ids exceeds SQLite's limit on bound variables). */
+function scopeBatches(scope, id, q) {
+  if (scope === 'batch') return { sql: 'SELECT id FROM batches WHERE id = ?', args: [id] };
+  if (scope === 'phase') return { sql: 'SELECT batch_id FROM phase_batches WHERE phase_id = ?', args: [id] };
+  const from = q.from ? `${q.from}T00:00:00.000Z` : '0000';
+  const to = q.to ? `${q.to}T23:59:59.999Z` : '9999';
+  return { sql: "SELECT id FROM batches WHERE status NOT IN ('queued', 'running') AND created_at BETWEEN ? AND ?", args: [from, to] };
+}
+
 export function collect(scope, id, q = {}) {
   let batches = [], title, phase = null;
   if (scope === 'batch') {
@@ -43,18 +57,21 @@ export function collect(scope, id, q = {}) {
   } else if (scope === 'phase') {
     phase = get('SELECT * FROM phases WHERE id = ?', id);
     if (!phase) throw new Error('Phase not found');
+  }
+  const sub = scopeBatches(scope, id, q);
+  const runs = get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${sub.sql})`, ...sub.args).n;
+  if (runs > REPORT_MAX_RUNS) {
+    throw Object.assign(new Error(`This ${scope === 'overall' ? 'period' : scope} holds ${runs.toLocaleString('en-US')} runs, and a report can cover up to ${REPORT_MAX_RUNS.toLocaleString('en-US')}. Choose a shorter period or a phase.`), { status: 413, expected: true });
+  }
+  if (scope === 'phase') {
     batches = all('SELECT b.* FROM batches b JOIN phase_batches pb ON pb.batch_id = b.id WHERE pb.phase_id = ? ORDER BY b.id', id);
     title = `Phase report: ${phase.name}`;
-  } else {
-    const from = q.from ? `${q.from}T00:00:00.000Z` : '0000';
-    const to = q.to ? `${q.to}T23:59:59.999Z` : '9999';
-    batches = all("SELECT * FROM batches WHERE status NOT IN ('queued', 'running') AND created_at BETWEEN ? AND ? ORDER BY id", from, to);
+  } else if (scope === 'overall') {
+    batches = all(`SELECT * FROM batches WHERE id IN (${sub.sql}) ORDER BY id`, ...sub.args);
     title = 'Overall performance report';
   }
-  const ids = batches.map((b) => b.id);
-  const ph = ids.map(() => '?').join(',') || 'NULL';
-  const measurements = ids.length ? hydrate(all(`SELECT * FROM measurements WHERE batch_id IN (${ph}) ORDER BY id`, ...ids)) : [];
-  const steps = ids.length ? all(`SELECT * FROM steps WHERE batch_id IN (${ph}) ORDER BY batch_id, seq`, ...ids) : [];
+  const measurements = hydrate(all(`SELECT * FROM measurements WHERE batch_id IN (${sub.sql}) ORDER BY id`, ...sub.args));
+  const steps = all(`SELECT * FROM steps WHERE batch_id IN (${sub.sql}) ORDER BY batch_id, seq`, ...sub.args);
   return { scope, id, q, title, phase, batches: batches.map((b) => ({ ...b, config: parse(b.config, {}), env: parse(b.env, {}) })), measurements, steps };
 }
 

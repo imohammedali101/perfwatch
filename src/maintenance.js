@@ -1,35 +1,56 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, all, run, tx, now, log, getSettings, DIRS, DATA_DIR, DB_PATH } from './db.js';
+import { backup as sqliteBackup } from 'node:sqlite';
+import { db, run, tx, now, log, getSettings, DIRS, DATA_DIR, DB_PATH } from './db.js';
 import { safeRmSync } from './util.js';
 
+const yieldToServer = () => new Promise((r) => setImmediate(r));
+
+let backupRunning = null;
+/**
+ * Writes today's backup with SQLite's incremental backup API: it copies a few hundred pages at a time and lets the
+ * server answer requests in between. (VACUUM INTO froze the whole server while it ran: 1.6 s at a year of history.)
+ * The copy is written under a temporary name and moved into place only when complete, so an interrupted backup
+ * never replaces a good one. A second request while one is running shares it.
+ */
 export function backupNow() {
-  const day = new Date().toISOString().slice(0, 10);
-  const file = path.join(DIRS.backups, `perfwatch-${day}.db`);
-  fs.rmSync(file, { force: true });
-  db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
-  const keep = getSettings().backupKeep;
-  const files = fs.readdirSync(DIRS.backups).filter((f) => /^perfwatch-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
-  for (const f of files.slice(0, Math.max(0, files.length - keep))) safeRmSync(path.join(DIRS.backups, f));
-  return file;
+  backupRunning ??= (async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    const file = path.join(DIRS.backups, `perfwatch-${day}.db`), part = `${file}.part`;
+    try {
+      safeRmSync(part);
+      await sqliteBackup(db, part, { rate: 256 });
+      fs.rmSync(file, { force: true });
+      fs.renameSync(part, file);
+    } catch (e) { safeRmSync(part); throw e; } finally { backupRunning = null; }
+    const keep = getSettings().backupKeep;
+    const files = fs.readdirSync(DIRS.backups).filter((f) => /^perfwatch-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
+    for (const f of files.slice(0, Math.max(0, files.length - keep))) safeRmSync(path.join(DIRS.backups, f));
+    return file;
+  })();
+  return backupRunning;
 }
 
-function backupIfDue() {
+async function backupIfDue() {
   const day = new Date().toISOString().slice(0, 10);
   if (!fs.existsSync(path.join(DIRS.backups, `perfwatch-${day}.db`))) {
-    try { log(null, 'info', `Daily backup written: ${backupNow()}`); } catch (e) { log(null, 'error', `Backup failed: ${e.message}`); }
+    try { log(null, 'info', `Daily backup written: ${await backupNow()}`); } catch (e) { log(null, 'error', `Backup failed: ${e.message}`); }
   }
 }
 
 // Metrics stay forever. Only bulky raw files and old logs expire.
-function retention() {
+// Looks only at batch folders that still exist (not at every batch in history) and yields to the server regularly,
+// so a long history cannot freeze it (the old version checked 26,000 folders in one go).
+async function retention() {
   const s = getSettings();
   const cutoff = new Date(Date.now() - s.retentionDays * 86400e3).toISOString();
-  const old = all("SELECT id FROM batches WHERE finished_at IS NOT NULL AND finished_at < ?", cutoff);
+  const dirs = fs.readdirSync(DIRS.artifacts).filter((n) => /^\d+$/.test(n));
+  const finishedAt = db.prepare('SELECT finished_at FROM batches WHERE id = ?');
   let removed = 0;
-  for (const b of old) {
-    const dir = path.join(DIRS.artifacts, String(b.id));
-    if (fs.existsSync(dir) && safeRmSync(dir)) removed++;
+  for (let i = 0; i < dirs.length; i++) {
+    if (i % 200 === 0) await yieldToServer();
+    const b = finishedAt.get(Number(dirs[i]));
+    if (b?.finished_at && b.finished_at < cutoff && safeRmSync(path.join(DIRS.artifacts, dirs[i]))) removed++;
   }
   if (removed) log(null, 'info', `Retention: removed raw files for ${removed} batches older than ${s.retentionDays} days (metrics kept)`);
   run('DELETE FROM logs WHERE ts < ?', new Date(Date.now() - s.logRetentionDays * 86400e3).toISOString());
@@ -40,21 +61,39 @@ function retention() {
 }
 
 export function startMaintenance() {
-  const job = () => { try { backupIfDue(); retention(); } catch (e) { log(null, 'error', `Maintenance failed: ${e.message}`); } };
+  const job = async () => { try { await backupIfDue(); await retention(); } catch (e) { log(null, 'error', `Maintenance failed: ${e.message}`); } };
   setTimeout(job, 10000);
+  setTimeout(artifactsMB, 3000);
   setInterval(job, 6 * 3600e3);
 }
 
+// Size of the raw-file folder: tens of thousands of files after a few months (3.4 s to count 26,000). It is measured in
+// the background with asynchronous file calls, and the Settings page shows the last measurement at once instead of
+// waiting: null until the first measurement finishes.
+let sizeCache = { at: 0, mb: null }, sizeScan = null;
+function artifactsMB() {
+  if (Date.now() - sizeCache.at > 5 * 60000) {
+    sizeScan ??= (async () => {
+      let bytes = 0;
+      const walk = async (d) => {
+        let entries; try { entries = await fs.promises.readdir(d, { withFileTypes: true }); } catch { return; }
+        const sizes = await Promise.all(entries.filter((e) => !e.isDirectory()).map((e) => fs.promises.stat(path.join(d, e.name)).then((st) => st.size, () => 0)));
+        bytes += sizes.reduce((x, y) => x + y, 0);
+        for (const e of entries) if (e.isDirectory()) await walk(path.join(d, e.name));
+      };
+      try { await walk(DIRS.artifacts); sizeCache = { at: Date.now(), mb: bytes / 1048576 }; } catch { /* keep the last value */ } finally { sizeScan = null; }
+    })();
+  }
+  return sizeCache.mb;
+}
+
 export function storageInfo() {
-  let artifactsMB = 0;
-  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else artifactsMB += fs.statSync(p).size / 1048576; } };
-  try { walk(DIRS.artifacts); } catch { /* empty */ }
   const size = (f) => (fs.existsSync(f) ? fs.statSync(f).size / 1048576 : 0);
   const dbMB = size(DB_PATH) + size(`${DB_PATH}-wal`);
   let freeMB = null;
   try { const st = fs.statfsSync(DATA_DIR); freeMB = (st.bavail * st.bsize) / 1048576; } catch { /* unsupported */ }
   const backups = fs.readdirSync(DIRS.backups).filter((f) => f.endsWith('.db')).sort();
-  return { dataDir: DATA_DIR, dbMB, artifactsMB, freeMB, backups };
+  return { dataDir: DATA_DIR, dbMB, artifactsMB: artifactsMB(), freeMB, backups };
 }
 
 // An imported batch is a finished record. It must never land in a state the runner acts on

@@ -36,7 +36,7 @@ test('v1 → v2 moves executables to local-config.json, keeps other settings, ba
   const r = open(dir);
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout.trim().split('\n').pop());
-  assert.equal(out.v, '2');
+  assert.equal(out.v, '3');
   assert.equal(out.s.k6Path, '/opt/k6');
   assert.equal(out.s.regions[0].id, 'vpn-nl');
   assert.equal(out.s.psiDailyBudget, 7);
@@ -53,7 +53,7 @@ test('a fresh database ends up at the current version without a backup', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perfwatch-mig-'));
   const r = open(dir);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).v, '2');
+  assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).v, '3');
   assert.deepEqual(fs.readdirSync(path.join(dir, 'backups')), []);
 });
 
@@ -61,4 +61,21 @@ test('a database from a newer PerfWatch is refused', () => {
   const r = open(oldDb(99));
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /schema version 99/);
+});
+
+test('v2 → v3 adds the time index to a database that already holds data, and keeps the data', () => {
+  const dir = oldDb(2, (db) => {
+    db.exec("CREATE TABLE batches (id INTEGER PRIMARY KEY, plan_id INTEGER, profile_id INTEGER, name TEXT, kind TEXT NOT NULL, trigger TEXT NOT NULL, slot_id TEXT UNIQUE, status TEXT NOT NULL, config TEXT NOT NULL, env TEXT, progress TEXT, error TEXT, source TEXT, created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT)");
+    db.exec("CREATE TABLE measurements (id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL, step_id INTEGER, tool TEXT NOT NULL, url TEXT, device TEXT, network TEXT, region TEXT, run_index INTEGER, warmup INTEGER DEFAULT 0, ok INTEGER NOT NULL, metrics TEXT, env TEXT, artifact TEXT, error TEXT, created_at TEXT NOT NULL)");
+    db.exec("INSERT INTO batches(kind, trigger, status, config, created_at) VALUES ('audit', 'manual', 'done', '{}', '2026-01-01T00:00:00Z')");
+    db.exec("INSERT INTO measurements(batch_id, tool, ok, created_at) VALUES (1, 'lighthouse', 1, '2026-01-01T00:00:00Z')");
+  });
+  const r = open(dir);
+  assert.equal(r.status, 0, r.stderr);
+  const check = new DatabaseSync(path.join(dir, 'perfwatch.db'));
+  assert.ok(check.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_meas_tool_time'").get());
+  assert.equal(check.prepare('SELECT COUNT(*) n FROM measurements').get().n, 1);
+  assert.ok(fs.readdirSync(path.join(dir, 'backups')).some((f) => f.startsWith('pre-migration-v2-')), 'a backup is taken before upgrading data');
+  const plan = check.prepare("EXPLAIN QUERY PLAN SELECT m.id FROM measurements m WHERE m.tool = 'lighthouse' AND m.created_at >= '2026-01-01'").all().map((x) => x.detail).join(' ');
+  assert.match(plan, /idx_meas_tool_time/);
 });

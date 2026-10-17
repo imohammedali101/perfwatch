@@ -137,46 +137,72 @@ export const ratingLabel = { good: 'Good', ni: 'Needs improvement', poor: 'Poor'
 
 export function groupKey(m) { return [m.tool, m.url, m.device, m.network, m.region].join('|'); }
 
-/** Builds per-group lab statistics and data-quality flags from raw measurement rows. */
-export function labGroups(rows, settings = {}) {
-  const cvLimit = settings.unstableCvPct ?? 10;
-  const groups = new Map();
-  for (const r of rows) {
-    if (r.tool !== 'lighthouse' && r.tool !== 'psi') continue;
-    if (r.warmup) continue;
+/**
+ * Collects lab runs group by group, keeping only the numbers the statistics need (not the rows), so a year of
+ * history costs megabytes rather than gigabytes. Feed it rows one at a time, then call finish().
+ */
+const METRIC_IDS = Object.keys(METRICS);
+export class GroupAccumulator {
+  constructor() { this.groups = new Map(); }
+  add(r) {
+    if (r.tool !== 'lighthouse' && r.tool !== 'psi') return;
+    if (r.warmup) return;
     const k = groupKey(r);
-    if (!groups.has(k)) groups.set(k, { key: k, tool: r.tool, url: r.url, device: r.device, network: r.network, region: r.region, ok: [], failed: [], batches: new Set() });
-    const g = groups.get(k);
+    let g = this.groups.get(k);
+    if (!g) {
+      g = { key: k, tool: r.tool, url: r.url, device: r.device, network: r.network, region: r.region, okN: 0, failedN: 0, batches: new Set(), vals: {}, bench: [], versions: new Set(), chromes: new Set() };
+      for (const id of METRIC_IDS) g.vals[id] = [];
+      this.groups.set(k, g);
+    }
     g.batches.add(r.batch_id);
-    (r.ok ? g.ok : g.failed).push(r);
+    if (!r.ok) { g.failedN++; return; }
+    g.okN++;
+    for (const id of METRIC_IDS) { const v = r.metrics?.[id]; if (typeof v === 'number' && Number.isFinite(v)) g.vals[id].push(v); }
+    const b = r.env?.benchmarkIndex;
+    if (typeof b === 'number') g.bench.push(b);
+    if (r.env?.lighthouseVersion) g.versions.add(r.env.lighthouseVersion);
+    const c = r.env?.chromeVersion?.split('.')[0];
+    if (c) g.chromes.add(c);
   }
+  finish(settings = {}) { return finishGroups(this.groups, settings); }
+}
+
+/** Builds per-group lab statistics and data-quality flags from raw measurement rows (any iterable). */
+export function labGroups(rows, settings = {}) {
+  const acc = new GroupAccumulator();
+  for (const r of rows) acc.add(r);
+  return acc.finish(settings);
+}
+
+function finishGroups(groups, settings) {
+  const cvLimit = settings.unstableCvPct ?? 10;
   const out = [];
   for (const g of groups.values()) {
     const metrics = {};
     for (const [id, def] of Object.entries(METRICS)) {
-      const st = summarize(g.ok.map((r) => r.metrics?.[id]), def);
+      const st = summarize(g.vals[id], def);
       metrics[id] = { ...st, rating: rate(def, st.median) };
     }
-    const bench = g.ok.map((r) => r.env?.benchmarkIndex).filter((x) => typeof x === 'number');
-    const versions = [...new Set(g.ok.map((r) => r.env?.lighthouseVersion).filter(Boolean))];
-    const attempts = g.ok.length + g.failed.length;
+    const bench = g.bench;
+    const versions = [...g.versions];
+    const attempts = g.okN + g.failedN;
     const flags = [];
-    if (g.ok.length < 3) flags.push({ level: 'bad', text: `Only ${g.ok.length} successful run${g.ok.length === 1 ? '' : 's'} (low confidence)` });
-    if (attempts && g.failed.length / attempts > 0.2) flags.push({ level: 'bad', text: `${g.failed.length} of ${attempts} attempts failed` });
-    else if (g.failed.length) flags.push({ level: 'warn', text: `${g.failed.length} of ${attempts} attempts failed and were retried or excluded` });
+    if (g.okN < 3) flags.push({ level: 'bad', text: `Only ${g.okN} successful run${g.okN === 1 ? '' : 's'} (low confidence)` });
+    if (attempts && g.failedN / attempts > 0.2) flags.push({ level: 'bad', text: `${g.failedN} of ${attempts} attempts failed` });
+    else if (g.failedN) flags.push({ level: 'warn', text: `${g.failedN} of ${attempts} attempts failed and were retried or excluded` });
     if (metrics.lcp.n >= 3 && metrics.lcp.cv > cvLimit) flags.push({ level: 'bad', text: `Unstable: LCP varies ${metrics.lcp.cv.toFixed(1)}% between runs (limit ${cvLimit}%)` });
     if (metrics.score.n >= 3 && metrics.score.cv > cvLimit) flags.push({ level: 'warn', text: `Score varies ${metrics.score.cv.toFixed(1)}% between runs` });
     if (versions.length > 1) flags.push({ level: 'warn', text: `Mixed Lighthouse versions (${versions.join(', ')}); results are not strictly comparable` });
     const benchMed = median(bench);
     const slowRuns = benchMed > 0 ? bench.filter((x) => Math.abs(x - benchMed) / benchMed > 0.2).length : 0;
     if (slowRuns) flags.push({ level: 'warn', text: `${slowRuns} run${slowRuns === 1 ? '' : 's'} with test machine speed more than 20% from the median (busy host)` });
-    const chromes = [...new Set(g.ok.map((r) => r.env?.chromeVersion?.split('.')[0]).filter(Boolean))];
+    const chromes = [...g.chromes];
     if (chromes.length > 1) flags.push({ level: 'warn', text: `Mixed Chrome versions (${chromes.join(', ')}); results are not strictly comparable` });
     const outliers = (metrics.lcp.outliers || 0) + (metrics.tbt.outliers || 0);
     if (outliers) flags.push({ level: 'warn', text: `${outliers} outlier value${outliers === 1 ? '' : 's'} kept in the data (more than 2× the median)` });
     out.push({
       key: g.key, tool: g.tool, url: g.url, device: g.device, network: g.network, region: g.region,
-      n: g.ok.length, failed: g.failed.length, attempts, batches: g.batches.size,
+      n: g.okN, failed: g.failedN, attempts, batches: g.batches.size,
       metrics, versions, benchmark: summarize(bench), flags,
       reliable: !flags.some((f) => f.level === 'bad'),
     });
@@ -184,6 +210,58 @@ export function labGroups(rows, settings = {}) {
   return out.sort((a, b) => a.key.localeCompare(b.key));
 }
 
+/**
+ * Per-batch medians for each test (the trend charts), built while rows stream past. Rows must arrive in the
+ * order they were measured, so one test's runs in one batch are neighbours.
+ */
+export class TrendBuilder {
+  constructor(ids) { this.ids = ids; this.cur = null; this.series = {}; }
+  add(r, at) {
+    if (r.warmup || !r.ok || (r.tool !== 'lighthouse' && r.tool !== 'psi')) return;
+    const key = groupKey(r);
+    if (this.cur && (this.cur.key !== key || this.cur.batchId !== r.batch_id)) this.flush();
+    if (!this.cur) { this.cur = { key, batchId: r.batch_id, at, vals: {} }; for (const id of this.ids) this.cur.vals[id] = []; }
+    for (const id of this.ids) { const v = r.metrics?.[id]; if (typeof v === 'number' && Number.isFinite(v)) this.cur.vals[id].push(v); }
+  }
+  flush() {
+    const c = this.cur; if (!c) return;
+    const point = { batchId: c.batchId, at: c.at, metrics: {} };
+    // Only median, minimum, maximum and count are charted; a full summarize() here ran 490,000 times for a year of data.
+    for (const id of this.ids) {
+      const v = c.vals[id].sort((a, b) => a - b);
+      point.metrics[id] = v.length ? { median: quantile(v, 0.5), min: v[0], max: v[v.length - 1], n: v.length } : { median: undefined, min: undefined, max: undefined, n: 0 };
+    }
+    (this.series[c.key] ||= []).push(point);
+    this.cur = null;
+  }
+  finish(maxPoints = 400) {
+    this.flush();
+    return Object.fromEntries(Object.entries(this.series).map(([k, pts]) => [k, thinTrend(pts, maxPoints)]));
+  }
+}
+
+/**
+ * Keeps a chart readable and a response small: more than maxPoints batches are merged into maxPoints
+ * neighbouring groups (median of the medians, lowest minimum, highest maximum, total runs).
+ */
+export function thinTrend(points, maxPoints = 400) {
+  if (points.length <= maxPoints) return points;
+  const size = Math.ceil(points.length / maxPoints);
+  const out = [];
+  for (let i = 0; i < points.length; i += size) {
+    const chunk = points.slice(i, i + size);
+    const last = chunk[chunk.length - 1], mid = chunk[Math.floor(chunk.length / 2)];
+    const metrics = {};
+    for (const id of Object.keys(chunk[0].metrics)) {
+      const ms = chunk.map((p) => p.metrics[id]).filter((m) => m.n > 0);
+      metrics[id] = ms.length
+        ? { median: median(ms.map((m) => m.median)), min: Math.min(...ms.map((m) => m.min)), max: Math.max(...ms.map((m) => m.max)), n: ms.reduce((a, m) => a + m.n, 0) }
+        : { median: undefined, min: undefined, max: undefined, n: 0 };
+    }
+    out.push({ batchId: last.batchId, at: mid.at, metrics });
+  }
+  return out;
+}
 /** Latest field record per URL + form factor (field data is never averaged). */
 export function fieldRecords(rows) {
   const latest = new Map();

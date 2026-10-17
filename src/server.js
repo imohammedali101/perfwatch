@@ -1,5 +1,6 @@
 import './instance-lock.js'; // must stay first: refuses to start before the database is touched
 import http from 'node:http';
+import { Worker } from 'node:worker_threads';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -12,7 +13,6 @@ import { queuePlan, queueLoad, cancelBatch, runnerState, stallSeconds, recoverOn
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { startScheduler, nextRun } from './scheduler.js';
 import { buildReport, buildCsv, buildCompareReport, csvFromMeasurements } from './reports.js';
-import { labGroups, fieldRecords, summarize, verdict } from './stats.js';
 import { startMaintenance, backupNow, storageInfo, importBundle } from './maintenance.js';
 import { safeRmSync } from './util.js';
 
@@ -104,39 +104,28 @@ function cleanSettings(body) {
   return out;
 }
 
+// The Results page can cover a year or more of runs (hundreds of thousands of rows). It is computed in a worker
+// thread with its own read-only connection, so the server stays responsive meanwhile, and with a memory limit,
+// so a request that is too big fails with a clear message instead of taking the server down.
+const RESULTS_WORKER = new URL('./results-worker.js', import.meta.url);
+const RESULTS_MEM_MB = Number(process.env.PERFWATCH_RESULTS_MEM_MB) || 1024;
+let resultsQueue = Promise.resolve(); // one analysis at a time
 function results(q) {
-  const days = Math.min(3650, Math.max(1, Number(q.days) || 30));
-  const since = new Date(Date.now() - days * 86400e3).toISOString();
-  const tool = q.tool === 'psi' ? 'psi' : 'lighthouse';
-  const where = ['m.created_at >= ?', 'm.tool = ?'], args = [since, tool];
-  for (const k of ['url', 'device', 'network', 'region']) if (q[k]) { where.push(`m.${k} = ?`); args.push(q[k]); }
-  if (q.plan) { where.push('b.plan_id = ?'); args.push(Number(q.plan)); }
-  const rows = all(`SELECT m.*, b.created_at AS batch_at FROM measurements m JOIN batches b ON b.id = m.batch_id WHERE ${where.join(' AND ')} ORDER BY m.id`, ...args)
-    .map((r) => ({ ...r, metrics: parse(r.metrics, {}) || {}, env: parse(r.env, {}) || {} }));
-  const s = getSettings();
-  const groups = labGroups(rows, s);
-  const trend = {};
-  const byBatch = new Map();
-  for (const r of rows) {
-    if (r.warmup || !r.ok) continue;
-    const k = [r.tool, r.url, r.device, r.network, r.region].join('|');
-    const bk = `${k}#${r.batch_id}`;
-    if (!byBatch.has(bk)) byBatch.set(bk, { key: k, batchId: r.batch_id, at: r.batch_at, rows: [] });
-    byBatch.get(bk).rows.push(r);
-  }
-  for (const x of byBatch.values()) {
-    const point = { batchId: x.batchId, at: x.at, metrics: {} };
-    for (const id of CORE_METRICS) { const st = summarize(x.rows.map((r) => r.metrics[id])); point.metrics[id] = { median: st.median, min: st.min, max: st.max, n: st.n }; }
-    (trend[x.key] ||= []).push(point);
-  }
-  const opts = all(`SELECT DISTINCT url, device, network, region FROM measurements WHERE tool = ? AND created_at >= ?`, tool, since);
-  const fieldRows = all("SELECT * FROM measurements WHERE tool = 'crux' AND ok = 1 AND created_at >= ? ORDER BY id DESC LIMIT 200", since).map((r) => ({ ...r, metrics: parse(r.metrics, {}) }));
-  return {
-    groups, trend, field: fieldRecords(fieldRows), verdict: verdict(groups),
-    options: { urls: [...new Set(opts.map((o) => o.url))], devices: [...new Set(opts.map((o) => o.device))], networks: [...new Set(opts.map((o) => o.network))], regions: [...new Set(opts.map((o) => o.region))] },
-  };
+  const job = resultsQueue.then(() => new Promise((resolve, reject) => {
+    const worker = new Worker(RESULTS_WORKER, {
+      workerData: { dbPath: DB_PATH, query: q, settings: getSettings() },
+      resourceLimits: { maxOldGenerationSizeMb: RESULTS_MEM_MB, maxYoungGenerationSizeMb: 64 },
+    });
+    const timer = setTimeout(() => { worker.terminate(); reject(new HttpError(504, 'This period took too long to analyse. Choose a shorter period.')); }, 120000);
+    let settled = false;
+    const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v); };
+    worker.once('message', (m) => done(m.ok ? resolve : reject, m.ok ? m.result : new Error(m.error)));
+    worker.once('error', (e) => done(reject, e?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? new HttpError(507, 'This period holds too many runs to analyse at once. Choose a shorter period.') : e));
+    worker.once('exit', (code) => done(reject, new Error(`Results worker stopped unexpectedly (code ${code})`)));
+  }));
+  resultsQueue = job.catch(() => {}); // a failed analysis must not block the next one
+  return job;
 }
-
 function status() {
   const st = runnerState();
   const running = get("SELECT * FROM batches WHERE status = 'running' ORDER BY id LIMIT 1");
@@ -174,9 +163,9 @@ route('GET', '/api/presets', () => ({
 }));
 route('POST', '/api/scheduler', async ({ body }) => { saveSettings({ paused: !!body.paused }); log(null, 'info', body.paused ? 'Scheduling paused' : 'Scheduling resumed'); return { paused: !!body.paused }; });
 
-route('GET', '/api/settings', () => ({ settings: settingsOut(), storage: storageInfo() }));
+route('GET', '/api/settings', async () => ({ settings: settingsOut(), storage: await storageInfo() }));
 route('PUT', '/api/settings', ({ body }) => { saveSettings(cleanSettings(body)); return { settings: settingsOut() }; });
-route('POST', '/api/backup', () => ({ file: backupNow(), storage: storageInfo() }));
+route('POST', '/api/backup', async () => ({ file: await backupNow(), storage: storageInfo() }));
 
 route('GET', '/api/plans', () => all('SELECT * FROM plans ORDER BY id').map(planOut));
 const savePlan = (body, id) => {
@@ -370,7 +359,7 @@ const server = http.createServer(async (req, res) => {
     }
     send(res, 404, { error: 'Not found' });
   } catch (e) {
-    if (!(e instanceof HttpError)) log(null, 'error', `${req.method} ${req.url}: ${e.stack || e.message}`);
+    if (!(e instanceof HttpError) && !e.expected) log(null, 'error', `${req.method} ${req.url}: ${e.stack || e.message}`); // e.expected: a request problem, not a fault
     if (!res.headersSent) send(res, e.status || 500, { error: e.status ? e.message : `Unexpected error: ${e.message}`, details: e.details });
   }
 });
