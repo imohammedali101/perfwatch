@@ -28,6 +28,10 @@ export function largestStep(rows, key, minRelative = 0.05) {
 }
 
 const LIMIT = 0.01; // 1 % per hour
+// Memory readings have noise of a few hundred KB, and a young process is still compiling code and filling bounded caches
+// (a heap-snapshot comparison of 30 minutes of real audits found a heap that shrank by 369 KB while the soak's
+// retained-memory reading drifted +0.38 MB/h). A trend only counts once it adds up to more than this.
+const NOISE_FLOOR_MB = 1;
 const MIN_SPAN_MIN = 60; // a trend over less than an hour is indistinguishable from noise
 
 /**
@@ -56,7 +60,9 @@ export function judgeMemory(rows) {
   const check = (key, label) => {
     if (!rows.some((r) => r[key] != null)) return null;
     const t = trendIgnoringStep(half, key);
-    if (t.rel > LIMIT) fails.push(`${label} keeps climbing: ${(t.rel * 100).toFixed(2)}%/h (${t.abs.toFixed(2)} MB/h) over the second half`);
+    const hours = (half.at(-1).minute - half[0].minute) / 60, total = t.abs * hours;
+    if (t.rel > LIMIT && total >= NOISE_FLOOR_MB) fails.push(`${label} keeps climbing: ${(t.rel * 100).toFixed(2)}%/h (${t.abs.toFixed(2)} MB/h, ${total.toFixed(1)} MB in total) over the second half`);
+    else if (t.rel > LIMIT) notes.push(`${label} drifted ${t.abs.toFixed(2)} MB/h, which adds up to only ${total.toFixed(2)} MB over the second half: below the ${NOISE_FLOOR_MB} MB noise floor, so not judged. A run of ${Math.ceil(NOISE_FLOOR_MB / t.abs)} hours or more would show whether it continues.`);
     return t;
   };
   const rss = check('rss_mb', 'process memory (RSS)');

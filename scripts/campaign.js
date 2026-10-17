@@ -9,7 +9,8 @@
 //   soak       fake Chrome   production-like soak with dashboard polling and an open browser
 //
 // Usage: npm run campaign -- [--smoke] [--only accuracy,k6] [--out folder]
-//   --smoke  shortened phases (about 25 minutes) to prove the orchestration and the report
+//   --smoke   shortened phases (about 25 minutes) to prove the orchestration and the report
+//   --verify  only endurance (2 h) and soak (1 h), for checking a fix to what they measure (about 3 h)
 // Results: campaign-results/<timestamp>/{report.md, findings.json, summary.json, <phase>/...}
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,9 +24,10 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const flag = (k) => process.argv.includes(`--${k}`);
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
 const SMOKE = flag('smoke');
+const VERIFY = flag('verify'); // only the endurance and soak phases, longer: checks fixes to what they measure
 const ONLY = arg('only') ? arg('only').split(',') : null;
 const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-const OUT = path.resolve(arg('out', path.join(ROOT, 'campaign-results', `${SMOKE ? 'smoke-' : ''}${stamp}`)));
+const OUT = path.resolve(arg('out', path.join(ROOT, 'campaign-results', `${SMOKE ? 'smoke-' : VERIFY ? 'verify-' : ''}${stamp}`)));
 fs.mkdirSync(OUT, { recursive: true });
 const startedAt = new Date().toISOString();
 const log = (m) => { const line = `[${new Date().toISOString().slice(11, 19)}] ${m}`; console.log(line); fs.appendFileSync(path.join(OUT, 'campaign.log'), line + '\n'); };
@@ -35,14 +37,14 @@ const PHASES = [
   { id: 'accuracy', name: 'Accuracy (real Chrome)', script: 'validate-accuracy.js', needs: 'chrome',
     args: SMOKE ? ['--batches', '2', '--runs', '1'] : ['--batches', '12', '--runs', '7'], timeout: min(SMOKE ? 15 : 90) },
   { id: 'endurance', name: 'Real endurance (real Chrome, back to back)', script: 'soak.js', needs: 'chrome',
-    args: SMOKE ? ['--real', '--asap', '--hours', '0.1', '--sample', '20', '--runs', '2', '--pages', '2'] : ['--real', '--asap', '--hours', '1', '--sample', '60', '--runs', '5', '--pages', '3'], timeout: min(SMOKE ? 15 : 85) },
+    args: SMOKE ? ['--real', '--asap', '--hours', '0.1', '--sample', '20', '--runs', '2', '--pages', '2'] : ['--real', '--asap', '--hours', VERIFY ? '2' : '1', '--sample', '60', '--runs', '5', '--pages', '3'], timeout: min(SMOKE ? 15 : VERIFY ? 145 : 85) },
   { id: 'k6', name: 'k6 capacity and counters (real k6)', script: 'k6-capacity.js', needs: 'k6',
     args: SMOKE ? ['--quick'] : [], timeout: min(SMOKE ? 12 : 30) },
   { id: 'faults', name: 'Real-stack fault injection', script: 'faults-real.js', needs: 'chrome,k6',
     args: [], timeout: min(SMOKE ? 15 : 20) },
   { id: 'soak', name: 'Production-like soak (dashboard open, polling)', script: 'soak.js', needs: 'chrome',
-    args: SMOKE ? ['--poll', '--browser', '--hours', '0.1', '--sample', '20'] : ['--poll', '--browser', '--hours', '1.67', '--sample', '60'], timeout: min(SMOKE ? 12 : 125) },
-].filter((p) => !ONLY || ONLY.includes(p.id));
+    args: SMOKE ? ['--poll', '--browser', '--hours', '0.1', '--sample', '20'] : ['--poll', '--browser', '--hours', VERIFY ? '1' : '1.67', '--sample', '60'], timeout: min(SMOKE ? 12 : VERIFY ? 85 : 125) },
+].filter((p) => (!ONLY || ONLY.includes(p.id)) && (!VERIFY || ['endurance', 'soak'].includes(p.id)));
 
 // ---------- keep Windows awake for the whole run (no system setting is changed) ----------
 let awake = null;
@@ -74,7 +76,7 @@ async function environment() {
       'PerfWatch commit': sh('git', ['-C', ROOT, 'rev-parse', '--short', 'HEAD']) || '–', Node: process.version, Lighthouse: lh, Chrome: chromeVersion || 'not found', k6: k6?.split('\n')[0] || 'not found',
       OS: `${os.platform()} ${os.release()} (${os.arch()})`, CPU: `${os.cpus()[0]?.model.trim()} × ${os.cpus().length}`, RAM: `${(os.totalmem() / 2 ** 30).toFixed(1)} GB (${(os.freemem() / 2 ** 30).toFixed(1)} GB free at start)`,
       'Free disk': `${((st.bavail * st.bsize) / 2 ** 30).toFixed(0)} GB`, 'Power plan': process.platform === 'win32' ? (sh('powercfg', ['/getactivescheme']) || '–').replace(/^Power Scheme GUID:\s*\S+\s*/, '') : '–',
-      Mode: SMOKE ? 'smoke' : 'full',
+      Mode: SMOKE ? 'smoke' : VERIFY ? 'verify' : 'full',
     },
     has: { chrome: !!chrome, k6: !!k6 },
   };

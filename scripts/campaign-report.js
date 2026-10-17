@@ -74,9 +74,9 @@ function soakFindings(p) {
   if (j.poll?.status?.p95 > 25) out.push(finding(j.poll.status.p95 > 50 ? 'high' : 'low', p.id, `Status polling p95 is ${f1(j.poll.status.p95)} ms`, 'polled every 2 s by every open dashboard', 'Profile status() in src/server.js (batchSummary queries).'));
   if (j.poll?.report?.p95 > 500) out.push(finding('medium', p.id, `Batch report p95 is ${f1(j.poll.report.p95, 0)} ms while batches run`, `${j.poll.report.n} requests`, 'Profile buildReport in src/reports.js.'));
   if (j.loopP99Ms?.median > 100) out.push(finding('medium', p.id, `Event-loop delay p99 median is ${f1(j.loopP99Ms.median, 0)} ms`, `max ${f1(j.loopP99Ms.max, 0)} ms`, 'Look for synchronous work in the runner or reports (diagnostics: eventLoopDelayMs).'));
+  // Backup time is measured and asserted at year scale by test/perf/scale.test.js; extrapolating one sample proved unreliable.
   const g = j.growth?.projectedYear;
-  if (g?.backupSec > 5) out.push(finding('medium', p.id, `A year of 15-minute batches would make the daily backup take about ${f1(g.backupSec)} s`, `${f1(g.dbMB, 0)} MB projected; backup blocks the server while it runs`, 'Move the backup to a background connection or lower retention (src/maintenance.js).'));
-  else if (g) out.push(finding('info', p.id, `A year of 15-minute batches projects to ${f1(g.dbMB, 0)} MB and a ${f1(g.backupSec)} s backup`, `${(j.growth.dbMBPerBatch * 1024).toFixed(1)} KB per batch`, 'No action needed.'));
+  if (g) out.push(finding('info', p.id, `A year of 15-minute batches projects to ${f1(g.dbMB, 0)} MB`, `${(j.growth.dbMBPerBatch * 1024).toFixed(1)} KB per batch; backup ${j.growth.backupMs} ms (median of 3) at ${f1(j.growth.dbMB)} MB`, 'No action needed.'));
   if (j.dashboard?.consoleErrors) out.push(finding('high', p.id, `The open dashboard logged ${j.dashboard.consoleErrors} console error(s)`, j.dashboard.firstError, 'Reproduce in a browser; see public/assets/app.js.'));
   if (j.memory?.retainedEnd != null && j.memory.rssEnd != null) out.push(finding('info', p.id, `Memory at the end: process ${f1(j.memory.rssEnd)} MB, retained after collection ${f1(j.memory.retainedEnd)} MB`, `${j.batches} batches`, 'Baseline for the next campaign.'));
   return out;
@@ -133,7 +133,7 @@ export function buildReport({ env, phases, startedAt, finishedAt, mode }) {
         ['Polling latency (p50 / p95) status, plans, report, results', j.poll ? ['status', 'plans', 'report', 'results'].map((k) => `${k} ${f1(j.poll[k]?.p50)}/${f1(j.poll[k]?.p95)} ms`).join(', ') : '–'],
         ['Dashboard in browser (heap, DOM nodes)', j.dashboard ? `${f1(j.dashboard.heapStartMB)} → ${f1(j.dashboard.heapEndMB)} MB; ${j.dashboard.nodesStart} → ${j.dashboard.nodesEnd} nodes; ${j.dashboard.consoleErrors} errors` : '–'],
         ['Database growth', j.growth ? `${(j.growth.dbMBPerBatch * 1024).toFixed(1)} KB per batch; ${f1(j.growth.dbMB)} MB now; backup ${j.growth.backupMs} ms` : '–'],
-        ['Projected after a year of 15-minute batches', j.growth?.projectedYear ? `${f1(j.growth.projectedYear.dbMB, 0)} MB, backup ${f1(j.growth.projectedYear.backupSec)} s` : '–'],
+        ['Projected size after a year of 15-minute batches', j.growth?.projectedYear ? `${f1(j.growth.projectedYear.dbMB, 0)} MB` : '–'],
       ]), '');
       for (const n of j.notes || []) md.push(`Note: ${n}`, '');
     }

@@ -46,3 +46,23 @@ test('a step in the middle of the window is not growth, but a leak after the ste
   assert.deepEqual(judgeMemory(series((i) => (i < 180 ? 80 : 90) + (i % 7) * 0.1)).fails, []);
   assert.ok(judgeMemory(series((i) => (i < 270 ? 80 : 90 + (i - 270) / 30))).fails.length > 0); // +2 MB/h after the step
 });
+
+// The real 1-hour endurance run from the campaign (real Chrome): retained memory drifted +0.38 MB/h on a 16 MB base.
+// A heap-snapshot comparison of 30 minutes of real audits showed the heap shrinking, so this is not a leak.
+const [eh, ...el] = fs.readFileSync(new URL('../fixtures/endurance-1h.csv', import.meta.url), 'utf8').trim().split('\n');
+const ecols = eh.split(',');
+const endurance = el.map((l) => Object.fromEntries(l.split(',').map((v, i) => [ecols[i], Number(v)])));
+
+test('a sub-megabyte drift in a one-hour real run is noted, not failed', () => {
+  const r = judgeMemory(endurance);
+  assert.deepEqual(r.fails, []);
+  assert.match(r.notes.join(' '), /below the 1 MB noise floor/);
+});
+
+test('the same real run with a genuine leak added is still caught', () => {
+  const leaky = endurance.map((r) => ({ ...r, retained_mb: r.retained_mb + (r.minute / 60) * 4 })); // +4 MB/h
+  assert.match(judgeMemory(leaky).fails.join(), /retained memory after garbage collection keeps climbing/);
+  // A slow leak is caught once the run is long enough for it to add up: 0.4 MB/h over 12 hours.
+  const slow = Array.from({ length: 720 }, (_, i) => ({ minute: i, rss_mb: 80, retained_mb: 16 + (i / 60) * 0.4 }));
+  assert.match(judgeMemory(slow).fails.join(), /retained memory/);
+});

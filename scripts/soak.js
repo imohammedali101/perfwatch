@@ -127,9 +127,11 @@ await sleep(3000);
 const tmpLeft = fs.readdirSync(path.join(srv.dataDir, 'tmp')).filter((n) => n.startsWith('perfwatch-chrome-') || n.startsWith('job-'));
 const chromeLeft = REAL ? chromeProcs() : null;
 const finalDiag = (await srv.api('GET', '/api/diagnostics')).json;
-const t1 = performance.now();
-const backup = await srv.api('POST', '/api/backup', {}); // timed at the database size reached
-const backupMs = performance.now() - t1;
+// Three backups at the database size reached; one timing is too noisy to say anything (a single 618 ms sample once
+// suggested a backup 8x slower than the 76 ms measured on the same database).
+const backupTimes = []; let backup;
+for (let i = 0; i < 3; i++) { const t1 = performance.now(); backup = await srv.api('POST', '/api/backup', {}); backupTimes.push(performance.now() - t1); }
+const backupMs = [...backupTimes].sort((a, b) => a - b)[1];
 const recent = (await srv.api('GET', '/api/batches?limit=500')).json.filter((b) => b.started_at && b.finished_at && ['done', 'partial'].includes(b.status));
 const dashEnd = dash ? await dash.metrics() : null;
 if (browser) await browser.close();
@@ -205,7 +207,7 @@ const summary = {
   poll: POLL ? Object.fromEntries(Object.entries(lat).map(([k, v]) => [k, { n: v.length, p50: r1(pct(v, 50)), p95: r1(pct(v, 95)), max: r1(Math.max(...v, 0)) }]).concat([['errors', pollErrors.n]])) : null,
   dashboard: dash ? { heapStartMB: rows[1]?.dash_heap_mb, heapEndMB: lastThird('dash_heap_mb'), nodesStart: rows[1]?.dash_nodes, nodesEnd: lastThird('dash_nodes'), listenersEnd: lastThird('dash_listeners'), consoleErrors: dashErrors.length, firstError: dashErrors[0] || null } : null,
   growth: { dbMBPerBatch: dbPerBatch, dbMB: r1(dbMB), backupMs: Math.round(backupMs), backupOk: backup.status === 200,
-    projectedYear: dbPerBatch != null ? { batches: perYear, dbMB: r1(dbMB + dbPerBatch * perYear), backupSec: r1((backupMs / 1000) * ((dbMB + dbPerBatch * perYear) / Math.max(dbMB, 0.1))) } : null },
+    projectedYear: dbPerBatch != null ? { batches: perYear, dbMB: r1(dbMB + dbPerBatch * perYear) } : null },
 };
 if (JSON_OUT) fs.writeFileSync(JSON_OUT, JSON.stringify(summary, null, 2));
 console.log(`\nBatches finished: ${summary.batches}. ${verdict === 'INCONCLUSIVE' ? `INCONCLUSIVE: ${rows.length} samples over ${rows.at(-1)?.minute ?? 0} min. Run at least 30 minutes so warm-up is excluded.` : fails.length ? `FAIL:\n- ${fails.join('\n- ')}` : 'PASS: memory, handles, temp files and database growth are flat and no errors were logged.'}`);

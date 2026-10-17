@@ -9,7 +9,7 @@ const det = (lcp) => [{ regression: '+300 ms server delay', metric: 'ttfb', n: 1
 test('a clean campaign passes and still lists informational findings', () => {
   const r = buildReport({ ...base, phases: [
     { id: 'accuracy', name: 'Accuracy', status: 'PASS', seconds: 3000, json: { mde: { lcp: 100 }, evaluations: [{ take: 7, aa: aa(1), detection: det(9) }, { take: 5, aa: aa(1), detection: det(5) }], failedAttempts: 0 } },
-    { id: 'soak', name: 'Soak', status: 'PASS', seconds: 6000, json: { batches: 4000, hours: 1.7, fails: [], poll: { status: { p95: 18 } }, loopP99Ms: { median: 50, max: 90 }, memory: { rssEnd: 88, retainedEnd: 17 }, growth: { dbMBPerBatch: 0.01, projectedYear: { dbMB: 360, backupSec: 2.1 } } } },
+    { id: 'soak', name: 'Soak', status: 'PASS', seconds: 6000, json: { batches: 4000, hours: 1.7, fails: [], poll: { status: { p95: 18 } }, loopP99Ms: { median: 50, max: 90 }, memory: { rssEnd: 88, retainedEnd: 17 }, growth: { dbMBPerBatch: 0.01, projectedYear: { dbMB: 360 } } } },
   ] });
   assert.equal(r.verdict, 'ALL PASSED');
   assert.ok(!r.findings.some((f) => f.severity === 'high'));
@@ -24,7 +24,7 @@ test('failures become ranked, actionable findings', () => {
     { id: 'accuracy', name: 'Accuracy', status: 'FAIL', seconds: 3000, json: { mde: { lcp: 100 }, evaluations: [{ take: 7, aa: aa(9), detection: [{ regression: 'x', metric: 'tbt', n: 12, worse: 10, primary: true }] }], failedAttempts: 3, batches: 12 } },
     { id: 'endurance', name: 'Endurance', status: 'FAIL', seconds: 3600, json: { chrome: { leftAfterLastBatch: 2, maxProcsDuringRun: 9 }, runs: { ok: 90, failed: 10 }, durationsSec: { firstThirdMean: 100, lastThirdMean: 125 } } },
     { id: 'k6', name: 'k6', status: 'TIMEOUT', seconds: 1800, fails: ['no result after 30 min'] },
-    { id: 'soak', name: 'Soak', status: 'PASS', seconds: 6000, json: { batches: 100, hours: 1, fails: [], poll: { status: { p95: 80 }, report: { p95: 900, n: 5 } }, growth: { dbMBPerBatch: 0.5, projectedYear: { dbMB: 9000, backupSec: 40 } } } },
+    { id: 'soak', name: 'Soak', status: 'PASS', seconds: 6000, json: { batches: 100, hours: 1, fails: [], poll: { status: { p95: 80 }, report: { p95: 900, n: 5 } }, growth: { dbMBPerBatch: 0.5, projectedYear: { dbMB: 9000 } } } },
   ] });
   assert.equal(r.verdict, 'ATTENTION NEEDED');
   const titles = r.findings.map((f) => f.title).join('\n');
@@ -35,7 +35,7 @@ test('failures become ranked, actionable findings', () => {
   assert.match(titles, /Batch duration drifted 25\.0%/);
   assert.match(titles, /Phase timeout: k6/);
   assert.match(titles, /Status polling p95 is 80\.0 ms/);
-  assert.match(titles, /daily backup take about 40\.0 s/);
+  assert.doesNotMatch(titles, /backup take/); // no backup time is extrapolated from one sample
   const order = r.findings.map((f) => f.severity);
   assert.deepEqual(order, [...order].sort((a, b) => ['high', 'medium', 'low', 'info'].indexOf(a) - ['high', 'medium', 'low', 'info'].indexOf(b)));
   assert.match(r.findings.find((f) => /False alarms/.test(f.title)).suggestion, /METRICS\.lcp\.mde.*288/); // 230 × 1.25 = 287.5
