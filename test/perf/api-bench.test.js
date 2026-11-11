@@ -41,3 +41,33 @@ test('dashboard endpoints stay cheap at scale', async () => {
   assert.ok(plans < 200, `plans took ${plans.toFixed(0)} ms`);
   assert.ok(results < 1000, `results took ${results.toFixed(0)} ms`);
 });
+
+// A running batch with a large step list: what the dashboard's 2 s status poll costs while a big audit is in progress.
+test('status poll while a large batch runs: time and SQL statements per poll', async () => {
+  const batch = Number(run("INSERT INTO batches(plan_id, name, kind, trigger, status, config, created_at, started_at) VALUES (1, 'big', 'audit', 'manual', 'running', '{}', ?, ?)", now(), now()).lastInsertRowid);
+  const ins = db.prepare("INSERT INTO steps(batch_id, seq, tool, label, status, runs_total, runs_done) VALUES (?, ?, 'lighthouse', 'L', ?, 6, 6)");
+  const att = db.prepare("INSERT INTO measurements(batch_id, step_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, created_at) VALUES (?, ?, 'lighthouse', 'https://site.test/', 'moto-g-power', 'slow-4g', 'local', ?, 0, 1, '{}', '{}', ?)");
+  let current = 0;
+  db.exec('BEGIN');
+  for (let i = 0; i < 200; i++) {
+    const id = Number(ins.run(batch, i, i < 100 ? 'done' : i === 100 ? 'running' : 'pending').lastInsertRowid);
+    if (i === 100) current = id;
+    if (i <= 100) for (let r = 0; r < 6; r++) att.run(batch, id, r, now());
+  }
+  db.exec('COMMIT');
+  run('UPDATE batches SET progress = ? WHERE id = ?', JSON.stringify({ stepId: current, run: 2, of: 6, at: now() }), batch);
+  const calls = async () => (await srv.api('GET', '/api/diagnostics')).json.sqlCalls;
+  await srv.api('GET', '/api/status');
+  const c0 = await calls();
+  const n = 20, t0 = performance.now();
+  for (let i = 0; i < n; i++) assert.equal((await srv.api('GET', '/api/status')).status, 200);
+  const ms = (performance.now() - t0) / n;
+  const per = ((await calls()) - c0 - 1) / n; // minus the diagnostics call itself
+  const res = await srv.api('GET', '/api/status'), body = res.json;
+  console.log(`status with a running batch (200 steps, 606 attempts)  ${ms.toFixed(1).padStart(6)} ms  ${per.toFixed(0)} statements per poll  attempts sent: ${body.current.attempts.length}  payload ${(res.text.length / 1024).toFixed(1)} KB`);
+  assert.ok(ms < 50, `status took ${ms.toFixed(0)} ms`);
+  // Measured before the change: 28 statements and 63 KB (606 attempts). Two queries for all listed batches, only the current step's attempts.
+  assert.ok(per <= 20, `${per} statements per poll`);
+  assert.ok(body.current.attempts.length <= 6 && body.current.attempts.every((a) => a.step_id === current), 'only the current step is sent');
+  assert.ok(res.text.length < 45 * 1024, `payload ${res.text.length} bytes`);
+});

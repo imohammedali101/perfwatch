@@ -156,9 +156,11 @@ export const stmt = (sql) => {
   return s;
 };
 export const stmtCacheSize = () => cache.size;
-export const all = (sql, ...p) => stmt(sql).all(...p);
-export const get = (sql, ...p) => stmt(sql).get(...p);
-export const run = (sql, ...p) => stmt(sql).run(...p);
+// Statements executed so far; /api/diagnostics shows it, so the cost of a request can be measured as a difference.
+export const sqlStats = { calls: 0 };
+export const all = (sql, ...p) => { sqlStats.calls++; return stmt(sql).all(...p); };
+export const get = (sql, ...p) => { sqlStats.calls++; return stmt(sql).get(...p); };
+export const run = (sql, ...p) => { sqlStats.calls++; return stmt(sql).run(...p); };
 
 export function tx(fn) {
   db.exec('BEGIN IMMEDIATE');

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, errorStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
+import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, errorStats, sqlStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS } from './presets.js';
 import { normalizePlan, normalizeSchedule, describeSchedule, scheduleFit, INTERVALS, validTimezone } from './plans.js';
 import { normalizeProfile, buildPlan } from './tools/k6.js';
@@ -74,17 +74,35 @@ function profileOut(p) {
   return { id: p.id, name: p.name, profile, errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps },
     schedule, enabled: !!schedule.enabled, scheduleText: describeSchedule(schedule), nextRun: schedule.enabled ? nextRun(`k6:${p.id}`, schedule) : null };
 }
-function batchSummary(b) {
-  const st = all('SELECT tool, status, runs_total, runs_done, runs_failed FROM steps WHERE batch_id = ?', b.id);
-  const runs = st.filter((x) => x.tool === 'lighthouse');
-  return {
-    id: b.id, name: b.name, kind: b.kind, trigger: b.trigger, status: b.status, error: b.error, plan_id: b.plan_id, profile_id: b.profile_id,
-    created_at: b.created_at, started_at: b.started_at, finished_at: b.finished_at, source: b.source,
-    steps: { total: st.length, done: st.filter((x) => x.status === 'done').length, problems: st.filter((x) => ['failed', 'skipped', 'interrupted', 'cancelled'].includes(x.status)).length },
-    runs: { ok: runs.reduce((a, x) => a + (x.runs_done || 0), 0), failed: runs.reduce((a, x) => a + (x.runs_failed || 0), 0) },
-    phases: all('SELECT p.id, p.name FROM phases p JOIN phase_batches pb ON pb.phase_id = p.id WHERE pb.batch_id = ?', b.id),
-  };
+// A batch row without its large JSON columns (config, env, progress): lists and the status poll never show them.
+const BATCH_COLS = 'id, plan_id, profile_id, name, kind, trigger, status, error, source, created_at, started_at, finished_at';
+const PROBLEM_STEPS = new Set(['failed', 'skipped', 'interrupted', 'cancelled']);
+/** Summaries of several batches with two queries in total (steps and phases), not two per batch. */
+function batchSummaries(rows) {
+  if (!rows.length) return [];
+  const ids = JSON.stringify(rows.map((r) => r.id)); // one constant statement text, whatever the number of batches
+  const steps = new Map(), phases = new Map();
+  for (const s of all('SELECT batch_id, tool, status, runs_done, runs_failed FROM steps WHERE batch_id IN (SELECT value FROM json_each(?))', ids)) {
+    if (!steps.has(s.batch_id)) steps.set(s.batch_id, []);
+    steps.get(s.batch_id).push(s);
+  }
+  for (const p of all('SELECT pb.batch_id, p.id, p.name FROM phases p JOIN phase_batches pb ON pb.phase_id = p.id WHERE pb.batch_id IN (SELECT value FROM json_each(?))', ids)) {
+    if (!phases.has(p.batch_id)) phases.set(p.batch_id, []);
+    phases.get(p.batch_id).push({ id: p.id, name: p.name });
+  }
+  return rows.map((b) => {
+    const st = steps.get(b.id) || [];
+    const runs = st.filter((x) => x.tool === 'lighthouse');
+    return {
+      id: b.id, name: b.name, kind: b.kind, trigger: b.trigger, status: b.status, error: b.error, plan_id: b.plan_id, profile_id: b.profile_id,
+      created_at: b.created_at, started_at: b.started_at, finished_at: b.finished_at, source: b.source,
+      steps: { total: st.length, done: st.filter((x) => x.status === 'done').length, problems: st.filter((x) => PROBLEM_STEPS.has(x.status)).length },
+      runs: { ok: runs.reduce((a, x) => a + (x.runs_done || 0), 0), failed: runs.reduce((a, x) => a + (x.runs_failed || 0), 0) },
+      phases: phases.get(b.id) || [],
+    };
+  });
 }
+const batchSummary = (b) => batchSummaries([b])[0];
 
 function settingsOut() {
   const s = getSettings();
@@ -142,16 +160,19 @@ function results(q) {
 }
 function status() {
   const st = runnerState();
+  const settings = getSettings();
   const running = get("SELECT * FROM batches WHERE status = 'running' ORDER BY id LIMIT 1");
   const progress = running ? parse(running.progress) : null;
   const stepTool = progress?.stepId ? get('SELECT tool FROM steps WHERE id = ?', progress.stepId)?.tool : null;
   let current = null;
   if (running) {
     current = {
-      ...batchSummary(running), progress: parse(running.progress), cancelRequested: false,
+      ...batchSummary(running), progress, cancelRequested: false,
       stepList: all('SELECT id, seq, tool, label, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at FROM steps WHERE batch_id = ? ORDER BY seq', running.id),
       logs: all('SELECT ts, level, msg FROM logs WHERE batch_id = ? ORDER BY id DESC LIMIT 14', running.id).reverse(),
-      attempts: all("SELECT step_id, run_index, warmup, ok FROM measurements WHERE batch_id = ? AND tool = 'lighthouse' ORDER BY id", running.id),
+      // Only the step being run is drawn run by run, so only its attempts are sent (a big batch has thousands in all).
+      // batch_id stays in the filter: it is the indexed column (step_id alone scans every measurement ever stored: 63 ms at 240,000 rows).
+      attempts: progress?.stepId ? all("SELECT step_id, run_index, warmup, ok FROM measurements WHERE batch_id = ? AND step_id = ? AND tool = 'lighthouse' ORDER BY id", running.id, progress.stepId) : [],
     };
   }
   const nextRuns = scheduledJobs().map((j) => ({ planId: j.planId, profileId: j.profileId, name: j.name, at: nextRun(j.slotKey, j.sched) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
@@ -159,14 +180,14 @@ function status() {
   const since = new Date(Date.now() - 86400e3).toISOString();
   const byName = all("SELECT name, COUNT(*) AS n FROM batches WHERE status = 'skipped' AND created_at >= ? GROUP BY plan_id, profile_id, name ORDER BY n DESC LIMIT 5", since);
   return {
-    now: now(), lighthouse: LH_VERSION, paused: getSettings().paused, timezone: getSettings().defaultTimezone, errors: errorStats(),
-    runner: { busy: st.busy, stalledSec: running ? stallSeconds(progress, stepTool, getSettings()) : 0 },
+    now: now(), lighthouse: LH_VERSION, paused: settings.paused, timezone: settings.defaultTimezone, errors: errorStats(),
+    runner: { busy: st.busy, stalledSec: running ? stallSeconds(progress, stepTool, settings) : 0 },
     current,
     queue: all("SELECT id, name, kind, trigger, created_at FROM batches WHERE status = 'queued' ORDER BY id"),
     nextRuns,
     skipped: { total: get("SELECT COUNT(*) AS n FROM batches WHERE status = 'skipped' AND created_at >= ?", since).n, byName: byName.map((r) => ({ name: r.name, n: r.n })) },
     // Skipped slots are counted above, not listed here, so they cannot push the real batches off the page.
-    recent: all("SELECT * FROM batches WHERE status NOT IN ('queued', 'running', 'skipped') ORDER BY id DESC LIMIT 12").map(batchSummary),
+    recent: batchSummaries(all(`SELECT ${BATCH_COLS} FROM batches WHERE status NOT IN ('queued', 'running', 'skipped') ORDER BY id DESC LIMIT 12`)),
   };
 }
 
@@ -248,7 +269,7 @@ route('GET', '/api/batches', ({ query }) => {
   if (query.kind) { where.push('kind = ?'); args.push(query.kind); }
   if (query.plan) { where.push('plan_id = ?'); args.push(Number(query.plan)); }
   const limit = Math.min(500, Math.max(1, Math.trunc(Number(query.limit)) || 100));
-  return all(`SELECT * FROM batches ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ${limit}`, ...args).map(batchSummary);
+  return batchSummaries(all(`SELECT ${BATCH_COLS} FROM batches ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ${limit}`, ...args));
 });
 route('GET', '/api/batches/:id', ({ params }) => {
   const id = int(params.id);
@@ -336,7 +357,7 @@ route('GET', '/api/diagnostics', ({ query }) => {
   const dirSize = (d) => { let n = 0; try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); try { n += e.isDirectory() ? dirSize(p) : fs.statSync(p).size; } catch { /* vanished */ } } } catch { /* none */ } return n; };
   const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
   return {
-    at: now(), uptimeSec: Math.round(process.uptime()), memory: process.memoryUsage(), collected, activeResources: process.getActiveResourcesInfo().length,
+    at: now(), uptimeSec: Math.round(process.uptime()), memory: process.memoryUsage(), collected, activeResources: process.getActiveResourcesInfo().length, sqlCalls: sqlStats.calls,
     // Since the previous call, so repeated sampling shows a trend rather than a lifetime total.
     eventLoopDelayMs: (() => { const v = { p50: +(loopDelay.percentile(50) / 1e6).toFixed(1), p99: +(loopDelay.percentile(99) / 1e6).toFixed(1), max: +(loopDelay.max / 1e6).toFixed(1) }; loopDelay.reset(); return v; })(),
     tmpBytes: dirSize(DIRS.tmp), tmpEntries: fs.readdirSync(DIRS.tmp).length, dbBytes: size(DB_PATH) + size(`${DB_PATH}-wal`), ...errorStats(),
