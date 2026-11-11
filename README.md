@@ -16,10 +16,10 @@ It is one Node.js process with a built-in SQLite database. There is no Docker, R
 | **Google data** | PageSpeed Insights (mobile and desktop) and CrUX real-user data, with a daily budget and caching. |
 | **Network path** | Per page: DNS, connection and TLS time, TLS version, certificate expiry and trust, HTTP/2, redirects, compression, CDN cache state and origin response time. |
 | **Page discovery** | Optionally follow links from your start pages to test more pages, with depth, page limit, scope and robots.txt rules. |
-| **Load tests** | k6 smoke, load, stress, spike, soak, constant-rate and breakpoint tests, with checks that the result is about your site and not your own machine or CDN. |
+| **Load tests** | k6 smoke, load, stress, spike, soak, constant-rate and breakpoint tests, on their own schedule or at the end of a plan, with checks that the result is about your site and not your own machine or CDN. |
 | **Statistics** | Medians, spread, outlier flags, trend charts, and comparisons that call a change better or worse only when it beats normal run-to-run noise (Mann–Whitney test plus a minimum meaningful change). |
 | **Reports** | Batch, phase, date-range and side-by-side comparison reports as Markdown, JSON or CSV. |
-| **Scheduling** | Fixed intervals or set times of day in any timezone, with safe handling of daylight-saving changes and missed runs. |
+| **Scheduling** | Fixed intervals or set times of day in any timezone, for plans and load tests alike, with safe handling of daylight-saving changes and missed runs, and a warning when a batch cannot fit its interval. |
 | **Regions** | VPN rotation on your computer, or a free remote agent on GitHub Actions. |
 | **Operations** | Crash recovery, orphan cleanup, daily backups, retention, schema migrations and health endpoints. |
 
@@ -78,7 +78,9 @@ Any site can be tested. There is no allow-list.
 | Load test | Optionally run a k6 load test at the end of every batch. |
 | Schedule | A fixed interval (15 minutes to daily) or set times of day, in any timezone, on chosen weekdays. |
 
-Each combination of page × device × network × region is one *test*, run the number of times you chose. The form shows the total and an estimated duration as you type. Press **Run now** to start at once, or let the schedule run it.
+Each combination of page × device × network × region is one *test*, run the number of times you chose. The form shows the total and an estimated duration as you type (including an attached load test), and warns when a batch would take longer than its interval, because the slots it cannot make are skipped. Press **Run now** to start at once, or let the schedule run it. Pressing it again while that batch is still waiting or running does not queue a second one.
+
+**Several sites:** one plan per site is the simplest layout. **Clone** on the Plans page opens a new plan prefilled from an existing one, so a second site is a copy with a different URL.
 
 #### Discover linked pages
 
@@ -101,9 +103,11 @@ Discovery runs at the start of every batch, so new pages are picked up automatic
 
 **Pause scheduling** stops new scheduled batches. It does not stop a batch that is already running.
 
+One batch runs at a time. If a plan's next slot arrives while its previous batch is still queued or running, that slot is recorded as *skipped*, and Overview shows how many slots were skipped in the last 24 hours and for which plans. Repeated skips mean the plan is too big for its interval.
+
 ### 3. Read results
 
-**Results** lists every test with its median score, LCP, TBT and CLS, a rating and a data-quality verdict. Select a test to see:
+**Results** lists every test with its median score, LCP, TBT and CLS, a rating and a data-quality verdict. Filter by period, source, **site**, **plan**, page, device, network and region; the real-user section follows the page and site filters. Two plans that test the same page share a row until you pick one of them. Select a test to see:
 
 - A trend chart of the median per batch, with the min-to-max range shaded and the good/poor thresholds marked.
 - Every metric with median, min, max, standard deviation, CV (variation between runs), P95 (only from 20 runs) and n (the number of runs behind it).
@@ -142,7 +146,7 @@ Every report has the same structure:
 | 6. Configuration | Exactly what was tested, on which machine and versions |
 | 7. Appendix | Every individual run, with a link to its raw file |
 
-Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row per run). A report covers up to 60,000 runs (about 78 days of 15-minute batches with 3 pages). For longer periods, choose a shorter range or a phase.
+Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row per run). The overall report takes a date range and can be limited to one site or one plan. A report covers up to 60,000 runs (about 78 days of 15-minute batches with 3 pages). For longer periods, choose a shorter range or a phase.
 
 ## Load tests (k6)
 
@@ -159,6 +163,8 @@ Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row p
 | Breakpoint | Raise the rate until a limit fails, then stop, to find maximum capacity. Capacity is the highest rate the site completed over 5 seconds. |
 
 Set pass limits (95th and 99th percentile response time, failed requests, checks). The report shows requests per second, the latency distribution, where time goes (connecting, TLS, server wait, receiving), per-step numbers and each limit's result.
+
+**Running it:** press **Run** on the Load tests page, attach it to a plan so it runs after the audits, or give it a **schedule of its own** in the load-test form. A scheduled load test runs as its own batch, independent of any plan, and sends its traffic unattended, so keep it small and point it only at sites you own. **Clone** copies an existing load test as a starting point.
 
 **Is the result really about your site?** The report checks three things that quietly make a load test measure something else, and warns you:
 
@@ -207,6 +213,8 @@ npm run agent -- import bundle.json     # on your main computer
 - **Isolated runs.** Every audit gets its own process and fresh Chrome profile with a time limit. Chrome is always closed afterwards, even if PerfWatch crashes.
 - **One automatic retry** per failed run. Every failure is recorded and shown.
 - **Dead hosts are detected.** If a site stops answering mid-batch, its remaining pages are skipped instead of burning minutes on timeouts.
+- **A broken Chrome is detected.** If four audits in a row fail across two pages while the pages answer, the remaining Lighthouse steps of the batch are skipped with the last error, instead of two attempts per run per page at up to 150 s each.
+- **Failed batches count as errors**, so the sidebar and `GET /api/health` show them. A deleted load test still appears in its plan's batches as a skipped step with the reason.
 - **Crash recovery.** After a restart an unfinished batch is marked *interrupted* with its results kept, and leftover Chrome and k6 processes are stopped (only processes that carry a PerfWatch marker).
 - **Stuck batches are flagged** on Overview when a step makes no progress for longer than it legitimately could.
 - **One server per data folder,** enforced by an operating-system lock that is released even after a crash, so there is no stale lock file to delete.
@@ -276,6 +284,9 @@ To move PerfWatch to another computer, stop it and copy the whole `data` folder.
 | "… can only be changed in local-config.json" | Chrome and k6 paths and VPN regions are edited in that file, not in Settings. |
 | Load test "Not ready" | Open it and tick the permission box (once per load test). |
 | Load test skipped: "Nothing answers at …" | The target did not respond. Check the URL and your connection. |
+| "Lighthouse failed 4 times in a row while the page was reachable" | Chrome or Lighthouse is failing on this machine, not the site. Check that Chrome starts, that `chromePath` is right, and the last error in the step. |
+| "N scheduled runs skipped in the last 24 hours" | A batch was still running when its next slot came. Widen the interval, or make the plan smaller (fewer pages, devices, networks or runs). |
+| Load test skipped: "Load test #N no longer exists" | The plan points at a deleted load test. Edit the plan and choose another. |
 | Report refused as too large | Choose a shorter period or a phase (limit: 60,000 runs). |
 | Results page says the period is too large | Choose a shorter period. |
 | Discovery finds fewer pages than expected | Raise link depth or maximum pages, choose *the whole site*, and note that pages built only by JavaScript are not followed. |
@@ -302,7 +313,7 @@ The tests use Node's built-in runner, so no test framework is installed.
 
 | Command | What it proves | Time |
 |---|---|---|
-| `npm test` | 146 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host handling), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
+| `npm test` | 164 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
 | `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
 | `npm run test:perf` | Report build time on 12,000 runs, cost of the endpoints the dashboard polls, and a year-scale benchmark (35,040 batches) with time and memory budgets for Results, reports, backup and start-up. | ~1 min |
 | `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%) and detection of known +300 ms regressions. Suggests minimum-change values. | 30–90 min |

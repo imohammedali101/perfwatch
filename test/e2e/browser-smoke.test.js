@@ -74,6 +74,12 @@ for (const scheme of ['light', 'dark']) {
       assert.doesNotMatch(text, /could not load|could not start/i, `${r}: ${text.slice(0, 200)}`);
       assert.ok(text.trim().length > 20, `${r} rendered nothing`);
     }
+    // Clone: the form opens prefilled from the source, with a '(copy)' name.
+    await go(`/plans/new?from=${ids.plan}`);
+    assert.match(await page.$eval('#name', (el) => el.value), /\(copy\)$/);
+    await go(`/load/new?from=${ids.k6}`);
+    assert.match(await page.$eval('#k-name', (el) => el.value), /\(copy\)$/);
+    await go(`/results?site=${encodeURIComponent(site.origin)}&plan=${ids.plan}`);
     assert.ok((await go('/plans')).includes(XSS), 'hostile plan name should appear as text');
     assert.equal(await page.evaluate(() => window.__xss), undefined, 'injected markup ran');
     assert.deepEqual(problems, []);

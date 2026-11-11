@@ -1,7 +1,7 @@
 import '../helpers/tmpdata.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizePlan, normalizeSchedule, normalizeCrawl, describeSchedule, validTimezone } from '../../src/plans.js';
+import { normalizePlan, normalizeSchedule, normalizeCrawl, describeSchedule, validTimezone, scheduleFit } from '../../src/plans.js';
 import { isAllowedHost, validUrl } from '../../src/util.js';
 
 const S = { regions: [{ id: 'eu' }], defaultTimezone: 'UTC' };
@@ -78,4 +78,13 @@ test('a schedule with every weekday unticked is an error; all seven days are sto
   assert.deepEqual(normalizeSchedule({ enabled: true }, S).errors, []); // omitted = every day (API clients, the CLI)
   assert.deepEqual(normalizeSchedule({ enabled: true, days: [0, 1, 2, 3, 4, 5, 6] }, S).schedule.days, []);
   assert.deepEqual(normalizeSchedule({ enabled: true, days: [1, 3] }, S).schedule.days, [1, 3]);
+});
+
+test('the estimate includes an attached load test, and a batch that cannot fit its interval is warned about', () => {
+  const base = normalizePlan(ok, S).estMin;
+  assert.equal(normalizePlan(ok, S, 600).estMin, base + 10);
+  assert.match(scheduleFit(40, { enabled: true, mode: 'interval', intervalMin: 15 }), /about 40 min.*repeats every 15 min.*skipped/);
+  assert.equal(scheduleFit(14, { enabled: true, mode: 'interval', intervalMin: 15 }), null);
+  assert.equal(scheduleFit(40, { enabled: false, mode: 'interval', intervalMin: 15 }), null);
+  assert.equal(scheduleFit(40, { enabled: true, mode: 'times', times: ['09:00'] }), null);
 });

@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, errorStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS } from './presets.js';
-import { normalizePlan, normalizeSchedule, describeSchedule, INTERVALS, validTimezone } from './plans.js';
+import { normalizePlan, normalizeSchedule, describeSchedule, scheduleFit, INTERVALS, validTimezone } from './plans.js';
 import { normalizeProfile, buildPlan } from './tools/k6.js';
 import { queuePlan, queueLoad, activeBatchFor, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -55,9 +55,16 @@ function readBody(req, limit = 25 * 1048576) {
 }
 const int = (v) => { const n = Number(v); if (!Number.isInteger(n) || n < 1) throw bad('Invalid id'); return n; };
 
+/** Seconds the plan's attached load test takes, so estimates cover the whole batch. */
+function k6SecondsFor(cfg, s) {
+  if (!cfg?.k6ProfileId) return 0;
+  const p = get('SELECT config FROM k6_profiles WHERE id = ?', Number(cfg.k6ProfileId));
+  return p ? buildPlan(normalizeProfile(parse(p.config)), s).plan.seconds : 0;
+}
 function planOut(p) {
+  const s = getSettings();
   const config = parse(p.config), schedule = parse(p.schedule);
-  const est = normalizePlan(config, getSettings());
+  const est = normalizePlan(config, s, k6SecondsFor(config, s));
   return { id: p.id, name: p.name, enabled: !!p.enabled, config, schedule, scheduleText: describeSchedule(schedule),
     nextRun: p.enabled ? nextRun(p.id, schedule) : null, totalRuns: est.totalRuns, estMin: est.estMin, upTo: est.upTo, created_at: p.created_at, updated_at: p.updated_at };
 }
@@ -183,16 +190,22 @@ const savePlan = (body, id) => {
   const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
   if (!name) throw bad('Give the plan a name.');
-  const p = normalizePlan(body.config || {}, s);
+  const p = normalizePlan(body.config || {}, s, k6SecondsFor(body.config, s));
   const sc = normalizeSchedule(body.schedule || {}, s);
   const errors = [...p.errors, ...sc.errors];
   if (p.config.k6ProfileId && !get('SELECT 1 FROM k6_profiles WHERE id = ?', p.config.k6ProfileId)) errors.push('The selected load test profile no longer exists.');
   if (errors.length) throw bad(errors[0], errors);
+  const warnings = [...p.warnings, scheduleFit(p.estMin, sc.schedule)].filter(Boolean);
   if (id) run('UPDATE plans SET name = ?, config = ?, schedule = ?, enabled = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), id);
   else id = Number(run('INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), now()).lastInsertRowid);
-  return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id)), warnings: p.warnings };
+  return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id)), warnings };
 };
-route('POST', '/api/plans/validate', ({ body }) => { const s = getSettings(); const p = normalizePlan(body.config || {}, s); const sc = normalizeSchedule(body.schedule || {}, s); return { errors: [...p.errors, ...sc.errors], warnings: p.warnings, totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) }; });
+route('POST', '/api/plans/validate', ({ body }) => {
+  const s = getSettings();
+  const p = normalizePlan(body.config || {}, s, k6SecondsFor(body.config, s));
+  const sc = normalizeSchedule(body.schedule || {}, s);
+  return { errors: [...p.errors, ...sc.errors], warnings: [...p.warnings, scheduleFit(p.estMin, sc.schedule)].filter(Boolean), totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) };
+});
 route('POST', '/api/plans', ({ body }) => savePlan(body));
 route('PUT', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); return savePlan(body, id); });
 route('PATCH', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); run('UPDATE plans SET enabled = ?, updated_at = ? WHERE id = ?', body.enabled ? 1 : 0, now(), id); return planOut(get('SELECT * FROM plans WHERE id = ?', id)); });
@@ -217,7 +230,7 @@ route('POST', '/api/k6profiles/validate', ({ body }) => {
   const s = getSettings();
   const { errors, plan } = buildPlan(normalizeProfile(body.profile || {}), s);
   const sc = normalizeSchedule(body.schedule || {}, s);
-  return { errors: [...errors, ...sc.errors], summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps }, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun('k6:0', sc.schedule) };
+  return { errors: [...errors, ...sc.errors], warnings: [scheduleFit(Math.ceil(plan.seconds / 60), sc.schedule)].filter(Boolean), summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps }, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun('k6:0', sc.schedule) };
 });
 route('POST', '/api/k6profiles', ({ body }) => saveProfile(body));
 route('PUT', '/api/k6profiles/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM k6_profiles WHERE id = ?', id)) throw new HttpError(404, 'Load test profile not found'); return saveProfile(body, id); });

@@ -34,7 +34,9 @@ export function queuePlan(planId, trigger = 'manual', slotId = null) {
   const s = getSettings();
   const regions = (s.regions || []).filter((r) => cfg.regions.includes(r.id)).map(({ id, label, country }) => ({ id, label, country }));
   const r = run(`INSERT OR IGNORE INTO batches(plan_id, profile_id, name, kind, trigger, slot_id, status, config, created_at)
-    VALUES (?, ?, ?, 'audit', ?, ?, 'queued', ?, ?)`, plan.id, k6?.id ?? null, plan.name, trigger, slotId, JSON.stringify({ plan: cfg, k6, regions }), now());
+    VALUES (?, ?, ?, 'audit', ?, ?, 'queued', ?, ?)`, plan.id, k6?.id ?? null, plan.name, trigger, slotId,
+  // A load test that no longer exists is remembered by id, so the batch shows a skipped step instead of silently dropping it.
+  JSON.stringify({ plan: cfg, k6, regions, k6Missing: cfg.k6ProfileId && !k6 ? cfg.k6ProfileId : null }), now());
   return r.changes ? Number(r.lastInsertRowid) : null;
 }
 
@@ -225,10 +227,13 @@ async function runBatch(b) {
       steps.regions.push(entry);
     }
   }
-  if (k6cfg) steps.k6 = addStep(id, seq++, 'k6', `Load test (k6): ${k6cfg.name}`, { region: 'local' });
+  if (k6cfg || cfgAll.k6Missing) steps.k6 = addStep(id, seq++, 'k6', `Load test (k6): ${k6cfg ? k6cfg.name : `#${cfgAll.k6Missing}`}`, { region: 'local' });
 
   const skip = (st, reason) => markStep(st.id, 'skipped', { reason });
   const down = new Map(); // origin -> why: hosts that stopped answering during this batch (circuit breaker)
+  // Audits that failed in a row while their page answered: when it happens across two pages, Chrome, not the page, is the likely cause.
+  const streak = { n: 0, steps: new Set(), lastError: null };
+  let tripped = null;
   const allSteps = () => [...steps.probe, ...steps.crux, ...steps.psi, ...steps.regions.flatMap((r) => [r.connect, ...r.lh].filter(Boolean)), steps.k6].filter(Boolean);
 
   // ---------- pre-flight ----------
@@ -265,7 +270,8 @@ async function runBatch(b) {
   }
   if (!fatal && steps.crux.length && !s.googleApiKey) { for (const x of steps.crux) skip(x, 'CrUX needs a Google API key (Settings)'); notes.push('CrUX skipped: no API key'); }
   let k6Plan = null;
-  if (!fatal && steps.k6) {
+  if (!fatal && steps.k6 && cfgAll.k6Missing) { skip(steps.k6, `Load test #${cfgAll.k6Missing} no longer exists; edit the plan and choose another.`); notes.push('Load test missing'); }
+  else if (!fatal && steps.k6) {
     const ver = await k6Version(s.k6Path);
     if (!ver) { skip(steps.k6, 'k6 was not found. Install k6, or set k6Path in local-config.json.'); notes.push('k6 not found'); }
     else {
@@ -389,8 +395,10 @@ async function runBatch(b) {
         if (!pending(st)) continue;
         const origin = originOf(st.url);
         if (down.has(origin)) { skip(st, down.get(origin)); continue; }
-        const r = await runLighthouseStep(id, st, plan, s, L);
+        if (tripped) { skip(st, tripped); continue; }
+        const r = await runLighthouseStep(id, st, plan, s, L, streak);
         if (r.down) { down.set(origin, r.down); L(`${origin} stopped answering; its remaining pages in this batch are skipped`, 'warn'); }
+        if (r.tripped) { tripped = r.tripped; L(`${tripped}; the remaining Lighthouse steps of this batch are skipped`, 'warn'); }
       }
     } finally {
       if (reg.region && !reg.region.missing) {
@@ -430,12 +438,16 @@ async function runBatch(b) {
 
 const originOf = (u) => { try { return new URL(u).origin; } catch { return u; } };
 
-/** Runs every run of one test. Resolves { down } when the host stopped answering, so the caller can skip its other pages. */
-async function runLighthouseStep(id, st, plan, s, L) {
+/**
+ * Runs every run of one test. Resolves { down } when the host stopped answering, so the caller can skip its other pages,
+ * or { tripped } when Lighthouse itself keeps failing: 4 failures in a row (the retry policy exhausted twice) while the
+ * page answered, spread over at least 2 pages, so one page Lighthouse cannot audit never costs its neighbours.
+ */
+async function runLighthouseStep(id, st, plan, s, L, streak = { n: 0, steps: new Set(), lastError: null }) {
   const total = plan.runs + (plan.warmup ? 1 : 0);
   markStep(st.id, 'running', { runs_total: total });
-  let okRuns = 0, failedRuns = 0, down = null;
-  for (let i = 0; i < total && !down; i++) {
+  let okRuns = 0, failedRuns = 0, down = null, tripped = null;
+  for (let i = 0; i < total && !down && !tripped; i++) {
     if (ctx.cancelled) break;
     const warm = plan.warmup && i === 0;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -446,7 +458,7 @@ async function runLighthouseStep(id, st, plan, s, L) {
       const r = await runLighthouse({ url: st.url, deviceId: st.device, networkId: st.network, method: plan.method, outPath, chromePath: s.chromePath || undefined, timeoutSec: s.lighthouseTimeoutSec, control: ctx.control });
       saveMeasurement({ batchId: id, stepId: st.id, tool: 'lighthouse', url: st.url, device: st.device, network: st.network, region: st.region,
         runIndex: i, warmup: warm, ok: r.ok, metrics: r.metrics, env: r.env, artifact: fs.existsSync(outPath) ? path.relative(DATA_DIR, outPath) : null, error: r.error });
-      if (r.ok) { if (!warm) okRuns++; break; }
+      if (r.ok) { streak.n = 0; streak.steps.clear(); if (!warm) okRuns++; break; }
       L(`Run ${i + 1}/${total} failed${attempt ? ' again' : ', retrying once'}: ${r.error}`, 'warn');
       if (ctx.cancelled) break;
       // Each failed audit of a dead host costs 20 s or more (150 s if it black-holes), and every page, run and retry
@@ -454,12 +466,14 @@ async function runLighthouseStep(id, st, plan, s, L) {
       const reach = await checkReachable(st.url);
       if (!reach.ok) { down = `Page stopped answering during the batch (${reach.reason}); remaining runs skipped`; break; }
       if (attempt === 1 && !warm) failedRuns++;
+      streak.n++; streak.steps.add(st.id); streak.lastError = r.error;
+      if (streak.n >= 4 && streak.steps.size >= 2) { tripped = `Lighthouse failed ${streak.n} times in a row while the page was reachable; check Chrome (${r.error})`; break; }
     }
     run('UPDATE steps SET runs_done = ?, runs_failed = ? WHERE id = ?', okRuns, failedRuns, st.id);
   }
   const status = ctx.cancelled ? 'cancelled' : okRuns === plan.runs ? 'done' : okRuns > 0 ? 'partial' : 'failed';
-  markStep(st.id, status, { runs_done: okRuns, runs_failed: failedRuns, reason: down || (failedRuns ? `${failedRuns} run(s) failed after a retry` : null) });
-  return { down };
+  markStep(st.id, status, { runs_done: okRuns, runs_failed: failedRuns, reason: down || tripped || (failedRuns ? `${failedRuns} run(s) failed after a retry` : null) });
+  return { down, tripped };
 }
 
 function finishBatch(id, error = null) {
@@ -472,6 +486,6 @@ function finishBatch(id, error = null) {
   else if (st.some((x) => x === 'done' || x === 'partial')) status = 'partial';
   else status = 'failed';
   run('UPDATE batches SET status = ?, finished_at = ?, error = COALESCE(?, error), progress = NULL WHERE id = ?', status, now(), error, id);
-  log(id, status === 'done' ? 'info' : 'warn', `Finished: ${status}`);
+  log(id, status === 'done' ? 'info' : status === 'failed' ? 'error' : 'warn', `Finished: ${status}`); // a failed batch counts as an error, so it is noticed
   return status;
 }

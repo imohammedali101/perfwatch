@@ -74,3 +74,21 @@ test('filters and options', async () => {
   const none = await get('&url=https%3A%2F%2Fnothing.test%2F'); // matching nothing is an empty result, not an error
   assert.deepEqual([none.groups.length, Object.keys(none.trend).length], [0, 0]);
 });
+
+test('site and plan filters: one site or one plan at a time, and the real-user section follows the filters', async () => {
+  const planId = Number(run("INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES ('Site A plan', '{}', '{}', 1, ?, ?)", now(), now()).lastInsertRowid);
+  const b = Number(run("INSERT INTO batches(plan_id, name, kind, trigger, status, config, created_at, finished_at) VALUES (?, 'p', 'audit', 'manual', 'done', '{}', ?, ?)", planId, now(), now()).lastInsertRowid);
+  const A2 = 'https://a.test/page';
+  for (const v of [2500, 2600, 2700]) run("INSERT INTO measurements(batch_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, created_at) VALUES (?, 'lighthouse', ?, 'moto-g-power', 'slow-4g', 'local', 0, 0, 1, ?, ?, ?)", b, A2, JSON.stringify({ score: 80, lcp: v, tbt: 10, cls: 0, fcp: 1000, si: 2000, ttfb: 100 }), env(2000), now());
+  for (const [url, lcp] of [[A, 2000], [B, 1500]]) run("INSERT INTO measurements(batch_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, created_at) VALUES (?, 'crux', ?, 'PHONE', 'field', 'google', 0, 0, 1, ?, '{}', ?)", b, url, JSON.stringify({ level: 'url', field: { lcp: { p75: lcp, good: 0.8 } } }), now());
+  const site = await get('&site=https%3A%2F%2Fa.test');
+  assert.deepEqual([...new Set(site.groups.map((g) => g.url))].sort(), [A, A2]);
+  assert.deepEqual(site.field.map((x) => x.url), [A], 'CrUX rows of other sites are left out');
+  assert.deepEqual(site.options.sites, ['https://a.test', 'https://b.test', 'https://long.test']);
+  assert.deepEqual(site.options.plans.filter((p) => p.id === planId), [{ id: planId, name: 'Site A plan' }]);
+  const plan = await get(`&plan=${planId}`);
+  assert.deepEqual(plan.groups.map((g) => [g.url, g.n]), [[A2, 3]], 'only the runs of that plan');
+  const page = await get(`&url=${encodeURIComponent(B)}`);
+  assert.deepEqual(page.field.map((x) => x.url), [B]);
+  assert.equal((await get()).field.length, 2);
+});

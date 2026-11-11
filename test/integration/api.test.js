@@ -214,3 +214,22 @@ test('settings errors name the field as the page shows it', async () => {
   assert.equal(r.status, 400);
   assert.match(r.json.error, /^Most virtual users must be between 1 and 100,?000\.$/);
 });
+
+test('a plan estimate counts its load test, and a plan or load test that cannot keep up with its interval gets a warning', async () => {
+  const saved0 = await srv.api('POST', '/api/k6profiles', { name: 'Soak 20', profile: { type: 'soak', vus: 5, durationMin: 20, permission: true, journey: [{ name: 'Home', url: 'https://site.test/' }] } });
+  assert.equal(saved0.status, 200, saved0.text);
+  const prof = saved0.json;
+  assert.ok(prof.summary.seconds >= 1200, prof.summary.seconds);
+  const cfg = { urls: ['https://site.test/'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 1, warmup: false };
+  const without = (await srv.api('POST', '/api/plans/validate', { config: cfg, schedule: {} })).json;
+  const withK6 = (await srv.api('POST', '/api/plans/validate', { config: { ...cfg, k6ProfileId: prof.id }, schedule: {} })).json;
+  assert.equal(withK6.estMin, without.estMin + Math.ceil(prof.summary.seconds / 60), 'the load test\'s minutes are added');
+  const fit = (await srv.api('POST', '/api/plans/validate', { config: { ...cfg, k6ProfileId: prof.id }, schedule: { enabled: true, mode: 'interval', intervalMin: 15 } })).json;
+  assert.match(fit.warnings.join(' '), /repeats every 15 min/);
+  assert.deepEqual(without.warnings.filter((w) => /repeats every/.test(w)), []);
+  const saved = (await srv.api('POST', '/api/plans', { name: 'Tight', config: { ...cfg, k6ProfileId: prof.id }, schedule: { enabled: true, mode: 'interval', intervalMin: 15 } })).json;
+  assert.match(saved.warnings.join(' '), /repeats every 15 min/);
+  assert.equal(saved.plan.estMin, withK6.estMin);
+  const load = (await srv.api('POST', '/api/k6profiles/validate', { profile: prof.profile, schedule: { enabled: true, mode: 'interval', intervalMin: 15 } })).json;
+  assert.match(load.warnings.join(' '), /repeats every 15 min/);
+});

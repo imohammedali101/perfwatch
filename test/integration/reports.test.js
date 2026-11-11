@@ -48,6 +48,20 @@ test('compare report across chosen batches, phases and overall report', () => {
   assert.match(buildReport('overall', null).markdown, /# Overall performance report/);
 });
 
+test('the overall report can be limited to one plan or one site', () => {
+  const other = Number(run(`INSERT INTO batches(plan_id, name, kind, trigger, status, config, env, created_at, started_at, finished_at) VALUES (2, 'other', 'audit', 'schedule', 'done', ?, '{}', ?, ?, ?)`,
+    JSON.stringify({ plan: { ...PLAN, urls: ['https://other.test/shop/'] } }), now(), now(), now()).lastInsertRowid);
+  const all = buildReport('overall', null);
+  const byPlan = buildReport('overall', null, { plan: '1' });
+  const bySite = buildReport('overall', null, { site: 'https://other.test' });
+  assert.ok(all.json.batches.length >= 4);
+  assert.ok(byPlan.json.batches.length >= 3 && byPlan.json.batches.every((b) => batches.includes(b.id)), 'only plan 1 batches');
+  assert.ok(!byPlan.json.batches.some((b) => b.id === other));
+  assert.deepEqual(bySite.json.batches.map((b) => b.id), [other]);
+  assert.match(bySite.markdown, /other\.test/);
+  assert.deepEqual(buildReport('overall', null, { site: 'https://nowhere.test' }).json.batches, []);
+});
+
 test('CSV export has a header and one line per run', () => {
   const lines = buildCsv('batch', batches[0]).trim().split('\n');
   assert.equal(lines.length, 6);

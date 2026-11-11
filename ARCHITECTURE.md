@@ -99,10 +99,11 @@ Errors are `HttpError` (status and message shown to the user) or unexpected (log
 |---|---|
 | Status | `GET /api/status` (running batch, steps, logs, queue, next runs, recent batches, stall seconds), `GET /api/presets`, `GET /api/health`, `GET /api/diagnostics` |
 | Settings | `GET/PUT /api/settings`, `POST /api/scheduler` (pause/resume), `POST /api/backup` |
+| Run now | `POST /api/plans/:id/run`, `POST /api/k6profiles/:id/run`: queue a batch, or answer `{ batchId, alreadyQueued: true }` when one for that plan or load test is still queued or running |
 | Plans | `GET/POST /api/plans`, `PUT/PATCH/DELETE /api/plans/:id`, `POST /api/plans/validate`, `POST /api/plans/:id/run` |
-| Load tests | `GET/POST /api/k6profiles`, `PUT/DELETE /api/k6profiles/:id`, `POST /api/k6profiles/validate`, `POST /api/k6profiles/:id/run` |
+| Load tests | `GET/POST /api/k6profiles`, `PUT/DELETE /api/k6profiles/:id`, `POST /api/k6profiles/validate` (profile and optional schedule; returns the schedule text, next run and fit warning) |
 | Batches | `GET /api/batches`, `GET/DELETE /api/batches/:id`, `POST /api/batches/:id/cancel` |
-| Analysis | `GET /api/results`, `GET /api/phases`, `POST/PUT/DELETE /api/phases…`, `GET /api/reports/:scope/:id` (scopes: batch, phase, overall, compare; formats: md, json, csv) |
+| Analysis | `GET /api/results` (filters: days, tool, site, plan, url, device, network, region), `GET /api/phases`, `POST/PUT/DELETE /api/phases…`, `GET /api/reports/:scope/:id` (scopes: batch, phase, overall, compare; formats: md, json, csv; overall also takes `plan` and `site`) |
 | Data exchange | `POST /api/import` |
 
 `/api/diagnostics` (authenticated) exposes process memory (optionally after a forced GC with `?gc=1` when started with `--expose-gc`), event-loop delay percentiles since the last call, open handle count, tmp folder size, database size and error counts. The soak test samples it every minute.
@@ -113,11 +114,13 @@ A single-page application in plain JavaScript with a hash router (`#/`, `#/plans
 
 ### 4.4 Scheduler (`scheduler.js`)
 
-- A plan's schedule is either an interval in minutes (`minuteOfDay % intervalMin === 0`) or a list of times of day, on chosen weekdays, in a named timezone.
+- `scheduledJobs()` lists everything that runs on a schedule: enabled plans and load tests (`k6_profiles.schedule`) whose schedule is enabled. Each job has a slot key: the plan id, or `k6:<id>` for a load test, so the two can never share a slot id.
+- A schedule is either an interval in minutes (`minuteOfDay % intervalMin === 0`) or a list of times of day, on chosen weekdays, in a named timezone.
 - `slotFor(plan, schedule, timestamp)` returns a wall-clock **slot id** such as `3@2026-10-17T09:15`, or null. A repeated hour at a daylight-saving change maps to the same id, so it never runs twice. A time that does not exist when clocks go forward never matches.
-- `batches.slot_id` is `UNIQUE`. `queuePlan` uses `INSERT OR IGNORE`, so an enqueue race or a restart cannot create a duplicate.
+- `batches.slot_id` is `UNIQUE`. `queuePlan` and `queueLoad` use `INSERT OR IGNORE`, so an enqueue race or a restart cannot create a duplicate.
 - Every 15 s the tick checks each minute since the last tick, looking back at most 10 minutes so a sleeping laptop does not produce a burst.
-- If the plan already has a queued or running batch, the slot is recorded as a `skipped` batch, so reports can compare planned with completed work.
+- If the job already has a queued or running batch (`activeBatchFor`; for a load test only batches of kind `load` count, because an audit batch may carry the same load test as its last step), the slot is recorded as a `skipped` batch with the job's kind, so reports can compare planned with completed work. `status()` counts the skips of the last 24 hours for Overview and leaves them out of its recent list.
+- `scheduleFit` (`plans.js`) warns at validation time when a batch's estimate (audits plus the attached load test) exceeds the interval, before the first skip happens.
 - Plans with `missed: 'catch-up'` get one run for the latest missed slot in the last 24 hours at start-up.
 - `nextRun` (shown on the dashboard) checks only minutes whose remainder modulo 15 can match, because every UTC offset is a multiple of 15 minutes, and is memoised per minute.
 
@@ -137,11 +140,11 @@ The runner polls for the oldest `queued` batch every 2 s and executes it. A modu
 | 6 | `region` + `lighthouse` | For each region: connect, check pages, run every page × device × network test, disconnect (always, in `finally`). |
 | 7 | `k6` | Always last and alone. |
 
-**Lighthouse step.** Each test runs `runs + warm-up` audits. A failed audit is retried once. After a failure the runner checks the host with `checkReachable`; if the host no longer answers, the step ends and the origin is added to a per-batch **circuit breaker** (`down` map), so the remaining pages of that origin are skipped with a reason instead of costing 20–150 s each.
+**Lighthouse step.** Each test runs `runs + warm-up` audits. A failed audit is retried once. After a failure the runner checks the host with `checkReachable`; if the host no longer answers, the step ends and the origin is added to a per-batch **circuit breaker** (`down` map), so the remaining pages of that origin are skipped with a reason instead of costing 20–150 s each. If the host does answer, the failure counts towards a per-batch **streak**: four failures in a row (the retry policy exhausted twice) spread over at least two pages means Chrome rather than the page is the likely cause, so the remaining Lighthouse steps are skipped with the last error. Any success resets the streak, and a single page Lighthouse cannot audit never costs its neighbours.
 
 **Progress and stall detection.** `setProgress` writes a timestamp to `batches.progress` at every step, attempt and k6 progress line. `stallSeconds` compares the age of that timestamp with the longest legitimate gap for the current tool (for example the Lighthouse timeout plus 60 s) and the dashboard shows a warning when it is exceeded.
 
-**Finishing.** `finishBatch` derives the batch status from the measured steps (`done`, `partial`, `failed`, `cancelled`). Pre-flight and the probe are supporting steps and do not affect it.
+**Finishing.** `finishBatch` derives the batch status from the measured steps (`done`, `partial`, `failed`, `cancelled`). Pre-flight and the probe are supporting steps and do not affect it. A `failed` batch is logged at `error` level, so it counts in the 24-hour error figure. A plan whose load test was deleted keeps its k6 step, skipped with the reason (`k6Missing` in the batch snapshot).
 
 **Cancellation.** `cancelBatch` marks queued batches cancelled, or sets `ctx.cancelled` and calls `ctx.control.kill()` for the running one. That call ends the current audit process tree, or asks k6 to stop through its API.
 
@@ -170,11 +173,11 @@ The Results page can span a year of history (hundreds of thousands of rows). To 
 - `server.js` starts a **worker thread** per request with `resourceLimits` (old generation 1024 MB by default), a 120 s timeout, and **one analysis at a time** (a promise queue).
 - The worker opens its own **read-only** SQLite connection and calls `computeResults`, which streams rows with `iterate()`, reads only the needed environment values with `json_extract` inside SQLite, and feeds `GroupAccumulator` and `TrendBuilder`, which keep only the numbers the statistics need.
 - Out-of-memory ends the worker and returns HTTP 507; a timeout returns 504. Both messages tell the user to choose a shorter period.
-- Warm-up rows are excluded in SQL, and the covering index `idx_meas_tool_time` turns a period into a range scan.
+- Warm-up rows are excluded in SQL, and the covering index `idx_meas_tool_time` turns a period into a range scan. A `site` filter matches every page under one origin (`instr(url, origin + '/') = 1`), a `plan` filter joins on `batches.plan_id`, and the real-user rows follow the page and site filters. The option lists include sites (origins of the pages seen) and plans.
 
 ### 4.8 Reports (`reports.js`)
 
-`collect(scope, id, query)` gathers batches, steps and measurements for a scope (batch, phase, overall date range). It **counts runs first** and refuses with HTTP 413 above `REPORT_MAX_RUNS` (60,000), before reading any rows. `buildReport` produces Markdown and a JSON object together (summary, data quality, results by tool, comparison, failures, configuration, appendix). `compareColumns` implements the multi-column comparison. `buildCsv` and `csvFromMeasurements` produce one row per run. `exportBundle` creates the bundle that remote agents hand to `importBundle`.
+`collect(scope, id, query)` gathers batches, steps and measurements for a scope (batch, phase, overall date range; the overall scope can be limited to one plan or to batches whose configuration snapshot names a page of one site). It **counts runs first** and refuses with HTTP 413 above `REPORT_MAX_RUNS` (60,000), before reading any rows. `buildReport` produces Markdown and a JSON object together (summary, data quality, results by tool, comparison, failures, configuration, appendix). `compareColumns` implements the multi-column comparison. `buildCsv` and `csvFromMeasurements` produce one row per run. `exportBundle` creates the bundle that remote agents hand to `importBundle`.
 
 ### 4.9 Maintenance (`maintenance.js`)
 
@@ -203,7 +206,7 @@ k6_profiles ─┐                    logs(id, batch_id, ts, level, msg)
 | Table | Holds |
 |---|---|
 | `plans` | Name, JSON config (pages, devices, networks, runs, probe, PSI/CrUX, crawl, regions), JSON schedule, enabled. |
-| `k6_profiles` | A saved load test (journey, type, limits, permission flag). |
+| `k6_profiles` | A saved load test (journey, type, limits, permission flag) and its optional schedule (`NULL` = manual only). |
 | `batches` | One execution. `config` is a **snapshot** of the plan and load test at queue time, so later edits do not change history. `env` records versions and machine. `progress` is the live heartbeat. |
 | `steps` | The planned work of a batch, with status, run counts and reason. |
 | `measurements` | One row per run or call. `tool` is `lighthouse`, `psi`, `crux`, `probe` or `k6`. `metrics` and `env` are JSON; `artifact` points to the gzipped raw file; `warmup` marks uncounted runs. |
@@ -214,7 +217,7 @@ k6_profiles ─┐                    logs(id, batch_id, ts, level, msg)
 
 Indexes: `idx_batches_status`, `idx_batches_plan`, `idx_steps_batch`, `idx_meas_batch`, `idx_meas_group (tool, url, device, network, region)` and `idx_meas_tool_time (tool, created_at, url, device, network, region)`.
 
-**Migrations.** Version 1 is the `CREATE` statements and never changes. Later versions are entries in `MIGRATIONS` (v2 moves executables to `local-config.json`; v3 adds `idx_meas_tool_time`). Before applying any migration to a database with data, `VACUUM INTO backups/pre-migration-v<n>-<timestamp>.db` is taken. Each migration runs in its own `BEGIN IMMEDIATE` transaction and rolls back on failure. A database newer than the code is refused.
+**Migrations.** Version 1 is the `CREATE` statements and never changes. Later versions are entries in `MIGRATIONS` (v2 moves executables to `local-config.json`; v3 adds `idx_meas_tool_time`; v4 adds `k6_profiles.schedule`). Before applying any migration to a database with data, `VACUUM INTO backups/pre-migration-v<n>-<timestamp>.db` is taken. Each migration runs in its own `BEGIN IMMEDIATE` transaction and rolls back on failure. A database newer than the code is refused.
 
 **Artifacts.** `data/artifacts/<batchId>/<name>.json.gz` holds the full per-run result (metrics, environment, top issues, main-thread profile). Reports link to them. Retention deletes the files after 90 days; the metrics rows remain.
 
@@ -267,7 +270,8 @@ POST /api/batches/:id/cancel ─► ctx.cancelled = true ─► control.kill()
 | Chrome left behind | Child kills Chrome if the parent disconnects; parent kills the tree after every audit; PID tracking with command-line markers for the next start. |
 | Hung audit | Per-audit timeout (`lighthouseTimeoutSec`, default 150 s), process tree kill. |
 | Dead or blocking site | Pre-flight reachability and challenge-page detection; circuit breaker per origin; k6 pre-flight refuses a target that answers nothing. |
-| Duplicate scheduled runs | Wall-clock slot ids with a unique constraint; skip recorded if busy. |
+| Broken Chrome | Four consecutive reachable failures across two pages skip the batch's remaining Lighthouse steps with the last error. |
+| Duplicate runs | Wall-clock slot ids with a unique constraint (prefixed for load tests); a skip recorded if busy; Run now answers with the batch already waiting. |
 | Server freezes | Results in a worker; backup is incremental; retention and size scans yield; reports are bounded by a run-count limit; Windows `taskkill` is not awaited. |
 | Memory growth | Streaming accumulators, capped statement cache, capped logs and warnings, capped worker heap. Verified by long soak tests (see section 9). |
 | Backup integrity | Written as `.part`, renamed when complete; migration backups before schema changes. |
@@ -319,3 +323,4 @@ Long real runs showed no growth in retained memory beyond a small warm-up, no le
 - LCP under simulated throttling is a weak detector of changes below about 270 ms; TTFB, FCP and TBT are reliable for small server-side changes.
 - Pages built only with JavaScript links are not discovered by the crawler.
 - Windows needs PowerShell for orphan detection; if processes cannot be inspected, none are killed.
+- Known but unchanged, because none was observed in the long runs: slots missed while scheduling is paused or while the machine sleeps for more than 10 minutes leave no `skipped` row; the PSI and CrUX daily budgets reset at UTC midnight and are shared by all plans; a start page that redirects to another origin is measured and stored under the requested URL without a warning; if the exit-IP lookup fails at VPN disconnect, the return to the local connection cannot be confirmed.

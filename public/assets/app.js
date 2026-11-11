@@ -579,10 +579,12 @@ page(/^\/results$/, async (q) => {
   const selected = r.groups.find((g) => g.key === query.test) || r.groups[0];
   const trend = selected ? r.trend[selected.key] || [] : [];
   const vt = r.verdict;
-  view.innerHTML = `<div class="page-head"><div><h1>Results</h1><p>Medians across batches, with the spread and number of runs behind every figure.</p></div></div>
+  const planName = (v) => r.options.plans.find((p) => String(p.id) === v)?.name || `Plan #${v}`;
+  view.innerHTML = `<div class="page-head"><div><h1>Results</h1><p>Medians across batches, with the spread and number of runs behind every figure. Pick a site or a plan to see it alone; two plans that test the same page share a row until you do.</p></div></div>
   <section class="panel"><div class="fields">
     <div class="field"><label for="f-days">Period</label><select id="f-days" data-filter="days">${[[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days'], [365, 'Last year'], [3650, 'Everything']].map(([v, l]) => `<option value="${v}" ${String(query.days) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
     <div class="field"><label for="f-tool">Source</label><select id="f-tool" data-filter="tool"><option value="lighthouse" ${query.tool === 'lighthouse' ? 'selected' : ''}>Lighthouse on this computer</option><option value="psi" ${query.tool === 'psi' ? 'selected' : ''}>PageSpeed Insights</option></select></div>
+    ${sel('site', 'Site', r.options.sites, (x) => x.replace(/^https?:\/\//, ''), 'All sites')}${sel('plan', 'Plan', r.options.plans.map((p) => String(p.id)), planName, 'All plans')}
     ${sel('url', 'Page', r.options.urls, shortUrl, 'All pages')}${sel('device', 'Device', r.options.devices, deviceLabel, 'All devices')}${sel('network', 'Network', r.options.networks, networkLabel, 'All networks')}${sel('region', 'Region', r.options.regions, (x) => x, 'All regions')}
   </div></section>
   ${!r.groups.length ? '<section class="panel"><p class="empty"><strong>No results for these filters.</strong> Run a plan, or widen the period.</p></section>' : `
@@ -736,6 +738,7 @@ page(/^\/load\/(new|\d+)$/, async (id, q) => {
 page(/^\/reports$/, async () => {
   const [phases, batches, plans] = await Promise.all([api('GET', '/api/phases'), api('GET', '/api/batches?limit=300'), api('GET', '/api/plans')]);
   const usable = batches.filter((b) => ['done', 'partial'].includes(b.status) && b.kind !== 'load');
+  const sites = [...new Set(plans.flatMap((p) => p.config.urls).map((u) => { try { return new URL(u).origin; } catch { return null; } }).filter(Boolean))].sort();
   const today = new Date().toISOString().slice(0, 10);
   const monthAgo = new Date(Date.now() - 30 * 86400e3).toISOString().slice(0, 10);
   view.innerHTML = `<div class="page-head"><div><h1>Reports and phases</h1><p>A phase is a named group of batches, such as "Before the redesign". Change which batches belong to a phase at any time; reports are recalculated from the raw runs instantly, without re-testing.</p></div>
@@ -761,6 +764,8 @@ page(/^\/reports$/, async () => {
   <section class="panel"><div class="panel-head"><div><h2>Overall report</h2><p class="muted small">Every finished batch in a date range, plus a side-by-side table of all phases.</p></div></div>
     <form class="row" id="overall"><div class="field" style="margin:0"><label for="from">From</label><input type="date" id="from" value="${monthAgo}"></div>
       <div class="field" style="margin:0"><label for="to">To</label><input type="date" id="to" value="${today}"></div>
+      <div class="field" style="margin:0"><label for="ov-site">Site</label><select id="ov-site"><option value="">All sites</option>${sites.map((s) => `<option value="${esc(s)}">${esc(s.replace(/^https?:\/\//, ''))}</option>`).join('')}</select></div>
+      <div class="field" style="margin:0"><label for="ov-plan">Plan</label><select id="ov-plan"><option value="">All plans</option>${plans.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
       <div class="field" style="margin:0"><label>&nbsp;</label><button class="primary" type="submit">Open overall report</button></div></form>
   </section>
   <section class="panel"><div class="panel-head"><div><h2>Import results from a remote agent</h2><p class="muted small">Bundles made by the GitHub Actions agent or a free cloud machine. Importing the same bundle twice is ignored.</p></div></div>
@@ -791,7 +796,13 @@ page(/^\/reports$/, async () => {
     location.hash = `#/report/compare/x?${mode()}=${[...picked].join(',')}`;
   };
   cmpRows();
-  $('#overall').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/report/overall/all?from=${$('#from').value}&to=${$('#to').value}`; });
+  $('#overall').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = new URLSearchParams({ from: $('#from').value, to: $('#to').value });
+    if ($('#ov-site').value) q.set('site', $('#ov-site').value);
+    if ($('#ov-plan').value) q.set('plan', $('#ov-plan').value);
+    location.hash = `#/report/overall/all?${q}`;
+  });
   S.actions.import = async () => {
     const files = [...$('#bundle').files];
     if (!files.length) return toast('Choose one or more bundle files first.', 'bad');

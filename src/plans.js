@@ -7,7 +7,8 @@ export function validTimezone(tz) {
   try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; }
 }
 
-export function normalizePlan(input = {}, settings) {
+/** @param k6Seconds the attached load test's duration, so the estimate covers the whole batch (the server looks it up). */
+export function normalizePlan(input = {}, settings, k6Seconds = 0) {
   const errors = [], warnings = [];
   const urls = [...new Set((input.urls || []).map((u) => String(u).trim()).filter(Boolean))];
   if (!urls.length) errors.push('Add at least one page URL.');
@@ -43,7 +44,7 @@ export function normalizePlan(input = {}, settings) {
   const pages = config.crawl.enabled ? Math.max(config.crawl.maxPages, urls.length) : urls.length;
   if (config.crawl.enabled && config.crawl.maxPages > 50) warnings.push(`Up to ${config.crawl.maxPages} pages can make batches very long. Start with 10–30.`);
   const totalRuns = pages * devices.length * networks.length * regions.length * (runs + (config.warmup ? 1 : 0));
-  const estMin = Math.ceil((totalRuns * estimateRunSeconds(config.method)) / 60);
+  const estMin = Math.ceil((totalRuns * estimateRunSeconds(config.method) + k6Seconds) / 60);
   if (totalRuns > 150) warnings.push(`This plan runs ${totalRuns} audits per batch (about ${estMin} minutes). Consider fewer combinations.`);
   return { errors, warnings, config, totalRuns, estMin, pages, upTo: config.crawl.enabled };
 }
@@ -82,6 +83,12 @@ export function normalizeSchedule(input = {}, settings) {
     errors,
     schedule: { enabled: !!input.enabled, mode, intervalMin, times: times.sort(), days: days.length === 7 ? [] : days, timezone: tz, missed: input.missed === 'catch-up' ? 'catch-up' : 'skip' },
   };
+}
+
+/** A batch that takes longer than its interval produces skipped slots; say so before it is saved. */
+export function scheduleFit(estMin, schedule) {
+  if (!schedule?.enabled || schedule.mode !== 'interval' || !(estMin > schedule.intervalMin)) return null;
+  return `A batch takes about ${estMin} min but the plan repeats every ${schedule.intervalMin} min; slots will be skipped. Widen the interval or make the batch smaller.`;
 }
 
 export function describeSchedule(s) {

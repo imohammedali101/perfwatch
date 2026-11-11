@@ -253,3 +253,35 @@ test('a host that stops answering mid-batch is not retried for every remaining r
   assert.equal(batch(id).status, 'failed');
   assert.ok(Date.now() - t0 < 15000, 'the batch should end quickly');
 });
+
+test('Lighthouse failing on two pages in a row while the site answers trips the breaker; the rest of the batch is skipped', async () => {
+  const id = await runPlan({ urls: [u('fake=fail&p=a'), u('fake=fail&p=b'), u('fake=ok&p=c'), u('fake=ok&p=d')], runs: 1 });
+  const [a, b, c, d] = steps(id, 'lighthouse');
+  assert.deepEqual([a.status, b.status, c.status, d.status], ['failed', 'failed', 'skipped', 'skipped']);
+  assert.equal(meas(id).length, 4, 'four attempts, not six or more');
+  assert.match(c.reason, /Lighthouse failed 4 times in a row while the page was reachable; check Chrome/);
+  assert.equal(batch(id).status, 'failed');
+  // A failed batch is an error, so the sidebar and /api/health show it.
+  assert.equal(get("SELECT level FROM logs WHERE batch_id = ? AND msg = 'Finished: failed'", id).level, 'error');
+});
+
+test('one page Lighthouse cannot audit does not trip the breaker for the other pages', async () => {
+  const id = await runPlan({ urls: [u('fake=fail&p=a'), u('fake=ok&p=b')], runs: 3 });
+  const [a, b] = steps(id, 'lighthouse');
+  assert.deepEqual([a.status, b.status, b.runs_done], ['failed', 'done', 3]);
+  assert.equal(batch(id).status, 'partial');
+  assert.equal(get("SELECT level FROM logs WHERE batch_id = ? AND msg = 'Finished: partial'", id).level, 'warn');
+});
+
+test('a success resets the failure streak', async () => {
+  const id = await runPlan({ urls: [u('fake=fail&p=a'), u('fake=ok&p=b'), u('fake=fail&p=c'), u('fake=ok&p=d')], runs: 1 });
+  assert.deepEqual(steps(id, 'lighthouse').map((s) => s.status), ['failed', 'done', 'failed', 'done']);
+});
+
+test('a plan whose load test was deleted shows a skipped k6 step instead of silently dropping it', async () => {
+  const id = await runPlan({ urls: [u('fake=ok')], runs: 1, k6ProfileId: 999999 });
+  const [k6] = steps(id, 'k6');
+  assert.equal(k6.status, 'skipped');
+  assert.match(k6.reason, /Load test #999999 no longer exists/);
+  assert.equal(batch(id).status, 'partial');
+});

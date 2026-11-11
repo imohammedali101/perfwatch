@@ -44,7 +44,11 @@ function scopeBatches(scope, id, q) {
   if (scope === 'phase') return { sql: 'SELECT batch_id FROM phase_batches WHERE phase_id = ?', args: [id] };
   const from = q.from ? `${q.from}T00:00:00.000Z` : '0000';
   const to = q.to ? `${q.to}T23:59:59.999Z` : '9999';
-  return { sql: "SELECT id FROM batches WHERE status NOT IN ('queued', 'running') AND created_at BETWEEN ? AND ?", args: [from, to] };
+  const where = ["status NOT IN ('queued', 'running')", 'created_at BETWEEN ? AND ?'], args = [from, to];
+  if (q.plan) { where.push('plan_id = ?'); args.push(Number(q.plan)); }
+  // One site: batches whose configuration snapshot lists a page of that origin (plan pages or load-test journey).
+  if (q.site) { where.push("config LIKE ? ESCAPE '\\'"); args.push(`%"${String(q.site).replace(/\/+$/, '').replace(/[%_\\]/g, '\\$&')}/%`); }
+  return { sql: `SELECT id FROM batches WHERE ${where.join(' AND ')}`, args };
 }
 
 export function collect(scope, id, q = {}) {
@@ -68,7 +72,8 @@ export function collect(scope, id, q = {}) {
     title = `Phase report: ${phase.name}`;
   } else if (scope === 'overall') {
     batches = all(`SELECT * FROM batches WHERE id IN (${sub.sql}) ORDER BY id`, ...sub.args);
-    title = 'Overall performance report';
+    const planName = q.plan ? get('SELECT name FROM plans WHERE id = ?', Number(q.plan))?.name : null;
+    title = `Overall performance report${planName ? ` for plan "${planName}"` : q.plan ? ` for plan #${q.plan}` : ''}${q.site ? ` for ${q.site}` : ''}`;
   }
   const measurements = hydrate(all(`SELECT * FROM measurements WHERE batch_id IN (${sub.sql}) ORDER BY id`, ...sub.args));
   const steps = all(`SELECT * FROM steps WHERE batch_id IN (${sub.sql}) ORDER BY batch_id, seq`, ...sub.args);
