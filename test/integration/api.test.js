@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.js';
 import { sleep } from '../../src/util.js';
 
@@ -189,4 +190,27 @@ test('Run now twice queues once and reports the batch that is already waiting', 
   const l2 = (await srv.api('POST', `/api/k6profiles/${prof.id}/run`, {})).json;
   assert.deepEqual(l2, { batchId: l1.batchId, alreadyQueued: true });
   await srv.api('POST', `/api/batches/${l1.batchId}/cancel`, {});
+});
+
+test('status counts scheduled runs skipped in the last 24 h and keeps them out of the recent list', async () => {
+  const db = new DatabaseSync(path.join(srv.dataDir, 'perfwatch.db'));
+  db.exec('PRAGMA busy_timeout = 5000');
+  const ins = db.prepare("INSERT INTO batches(plan_id, name, kind, trigger, slot_id, status, config, error, created_at, finished_at) VALUES (?, ?, 'audit', 'schedule', ?, ?, '{}', ?, ?, ?)");
+  const t = (minAgo) => new Date(Date.now() - minAgo * 60000).toISOString();
+  for (let i = 0; i < 13; i++) ins.run(1, 'Busy plan', `skip-${i}`, 'skipped', 'Skipped: busy', t(i + 1), t(i + 1));
+  ins.run(2, 'Old plan', 'skip-old', 'skipped', 'Skipped: busy', t(26 * 60), t(26 * 60)); // outside the window
+  for (let i = 0; i < 2; i++) ins.run(1, 'Busy plan', `done-${i}`, 'done', null, t(30 + i), t(20 + i));
+  db.close();
+  const st = (await srv.api('GET', '/api/status')).json;
+  assert.equal(st.skipped.total, 13);
+  assert.deepEqual(st.skipped.byName[0], { name: 'Busy plan', n: 13 });
+  assert.ok(!st.recent.some((b) => b.status === 'skipped'), 'skipped rows must not push real batches off the list');
+  assert.ok(st.recent.filter((b) => b.name === 'Busy plan' && b.status === 'done').length === 2);
+  assert.ok((await srv.api('GET', '/api/batches?status=skipped')).json.length >= 14, 'skipped rows stay in the batch list');
+});
+
+test('settings errors name the field as the page shows it', async () => {
+  const r = await srv.api('PUT', '/api/settings', { k6MaxVUs: 0 });
+  assert.equal(r.status, 400);
+  assert.match(r.json.error, /^Most virtual users must be between 1 and 100,?000\.$/);
 });

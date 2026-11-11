@@ -308,7 +308,7 @@ page(/^\/?$/, async () => {
   stopAction();
   openBatchAction();
   S.actions.pause = async (el) => { await api('POST', '/api/scheduler', { paused: el.dataset.paused !== '1' }); await draw(); };
-  S.actions['run-plan'] = async (el) => { const r = await api('POST', `/api/plans/${el.dataset.id}/run`, {}); toast(`Queued as batch #${r.batchId}.`); await draw(); };
+  S.actions['run-plan'] = async (el) => { queuedToast(await api('POST', `/api/plans/${el.dataset.id}/run`, {})); await draw(); };
   S.actions['run-load'] = (el) => runLoadAction(el, draw);
 
   setHTML($('#quick'), `<div class="panel-head"><h2>Run now</h2></div>
@@ -327,7 +327,8 @@ page(/^\/?$/, async () => {
     setHTML($('#next'), `<div class="panel-head"><h2>Up next</h2></div>
       ${st.queue.length ? `<h3>Waiting in the queue</h3><table><tbody>${st.queue.map((q) => `<tr><td>#${q.id} ${esc(q.name)}</td><td class="faint small">${esc(q.trigger)}, queued ${fmtDate(q.created_at)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">The queue is empty.</p>'}
       <h3 style="margin-top:14px">Scheduled</h3>
-      ${st.nextRuns.length ? `<table><tbody>${st.nextRuns.map((n) => `<tr><td>${esc(n.name)}</td><td class="num">${fmtDate(n.at)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing scheduled.</p>'}`);
+      ${st.nextRuns.length ? `<table><tbody>${st.nextRuns.map((n) => `<tr><td>${esc(n.name)}${n.profileId ? ' <span class="faint small">(load test)</span>' : ''}</td><td class="num">${fmtDate(n.at)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing scheduled.</p>'}
+      ${st.skipped?.total ? `<p class="notice warn" style="margin-top:14px">${st.skipped.total} scheduled run${st.skipped.total === 1 ? '' : 's'} skipped in the last 24 hours (${st.skipped.byName.map((x) => `${esc(x.name)}: ${x.n}`).join(', ')}). A batch was still running when its next slot came: shorten the plan or widen its interval.</p>` : ''}`);
     setHTML($('#recent'), batchRows(st.recent));
   }
   await draw();
@@ -342,9 +343,10 @@ async function runLoadAction(el, after) {
   });
   if (!ok) return;
   const r = await api('POST', `/api/k6profiles/${el.dataset.id}/run`, {});
-  toast(`Queued as batch #${r.batchId}.`);
+  queuedToast(r);
   if (after) await after();
 }
+const queuedToast = (r) => toast(r.alreadyQueued ? `Already queued as batch #${r.batchId}. Follow it on Overview.` : `Queued as batch #${r.batchId}. Follow it on Overview.`);
 
 // =====================================================================
 // Batch detail
@@ -404,6 +406,29 @@ page(/^\/batch\/(\d+)$/, async (id) => {
   every(2000, async () => { if (wasLive) await draw(); });
 }, null);
 
+// ---------- schedule editor, shared by plans and load tests ----------
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const newSchedule = () => ({ enabled: false, mode: 'interval', intervalMin: 60, times: ['09:00'], days: [], timezone: S.tz, missed: 'skip' });
+function scheduleFields(sc) {
+  const P = S.presets;
+  return `<label class="check" style="margin-bottom:12px"><input type="checkbox" id="sched-on" ${sc.enabled ? 'checked' : ''}><span>Run on a schedule</span></label>
+      <div class="fields">
+        <div class="field"><label for="mode">Repeat</label><select id="mode"><option value="interval" ${sc.mode === 'interval' ? 'selected' : ''}>At a fixed interval</option><option value="times" ${sc.mode === 'times' ? 'selected' : ''}>At set times of day</option></select></div>
+        <div class="field" data-mode="interval"><label for="interval">Every</label><select id="interval">${P.intervals.map((m) => `<option value="${m}" ${sc.intervalMin === m ? 'selected' : ''}>${m < 60 ? `${m} minutes` : m === 60 ? 'hour' : m === 1440 ? 'day (at midnight)' : `${m / 60} hours`}</option>`).join('')}</select></div>
+        <div class="field" data-mode="times"><label for="times">Times (24-hour)</label><input type="text" id="times" value="${esc(sc.times.join(', '))}" placeholder="09:00, 15:00, 21:00"></div>
+        <div class="field"><label for="tz">Timezone</label><input type="text" id="tz" list="tz-list" value="${esc(sc.timezone)}"><datalist id="tz-list">${P.timezones.map((t) => `<option value="${esc(t)}">`).join('')}</datalist></div>
+        <div class="field"><label for="missed">If a run was missed (computer off)</label><select id="missed"><option value="skip" ${sc.missed === 'skip' ? 'selected' : ''}>Skip it</option><option value="catch-up" ${sc.missed === 'catch-up' ? 'selected' : ''}>Run the latest missed one at startup</option></select></div>
+      </div>
+      <div class="field"><label>Days</label><div class="row">${DAY_NAMES.map((d, i) => `<label class="check"><input type="checkbox" name="day" value="${i}" ${!sc.days.length || sc.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('')}</div></div>`;
+}
+// The full list of ticked days is sent; the server stores all seven as "every day" and refuses none.
+const readSchedule = (form) => ({
+  enabled: $('#sched-on', form).checked, mode: $('#mode', form).value, intervalMin: Number($('#interval', form).value),
+  times: $('#times', form).value.split(/[\s,]+/).filter(Boolean), timezone: $('#tz', form).value.trim(), missed: $('#missed', form).value,
+  days: $$('input[name="day"]:checked', form).map((x) => Number(x.value)),
+});
+const scheduleVis = (form) => $$('[data-mode]', form).forEach((el) => { el.hidden = el.dataset.mode !== $('#mode', form).value; });
+
 // =====================================================================
 // Plans
 // =====================================================================
@@ -415,20 +440,21 @@ page(/^\/plans$/, async () => {
       ${plans.map((p) => `<tr><td><a href="#/plans/${p.id}"><strong>${esc(p.name)}</strong></a><br><span class="faint small">${p.config.urls.length} page${p.config.urls.length > 1 ? 's' : ''}, ${p.config.devices.length} device${p.config.devices.length > 1 ? 's' : ''}, ${p.config.networks.length} network${p.config.networks.length > 1 ? 's' : ''}, ${p.config.runs} runs each${p.config.crawl?.enabled ? `, discovers up to ${p.config.crawl.maxPages} pages ${p.config.crawl.depth} levels deep` : ''}</span></td>
         <td class="num">${p.upTo ? 'up to ' : ''}${p.totalRuns}<br><span class="faint small">about ${p.estMin} min</span></td><td>${esc(p.scheduleText)}</td><td>${p.nextRun ? fmtDate(p.nextRun) : '–'}</td>
         <td><label class="check"><input type="checkbox" data-act="toggle" data-id="${p.id}" ${p.enabled ? 'checked' : ''}> ${p.enabled ? 'On' : 'Off'}</label></td>
-        <td class="num"><div class="row" style="justify-content:flex-end"><button class="small" data-act="run" data-id="${p.id}">Run now</button><a class="btn small" href="#/plans/${p.id}">Edit</a></div></td></tr>`).join('')}
-    </tbody></table></div>` : '<p class="empty"><strong>No plans yet.</strong> Add the sites you may test in <a href="#/settings">Settings</a>, then <a href="#/plans/new">create a plan</a>.</p>'}</section>`;
-  S.actions.run = async (el) => { const r = await api('POST', `/api/plans/${el.dataset.id}/run`, {}); toast(`Queued as batch #${r.batchId}. Follow it on Overview.`); };
+        <td class="num"><div class="row" style="justify-content:flex-end"><button class="small" data-act="run" data-id="${p.id}">Run now</button><a class="btn small" href="#/plans/${p.id}">Edit</a><a class="btn small" href="#/plans/new?from=${p.id}" title="New plan with these settings">Clone</a></div></td></tr>`).join('')}
+    </tbody></table></div>` : '<p class="empty"><strong>No plans yet.</strong> A plan says which pages, devices and networks to test, how often, and on what schedule. <a href="#/plans/new">Create your first plan</a>.</p>'}</section>`;
+  S.actions.run = async (el) => queuedToast(await api('POST', `/api/plans/${el.dataset.id}/run`, {}));
   S.actions.toggle = async (el) => { await api('PATCH', `/api/plans/${el.dataset.id}`, { enabled: el.checked }); toast(el.checked ? 'Plan turned on. Its schedule is active.' : 'Plan turned off. It will not run on schedule.'); render(); };
 }, '/plans');
 
-page(/^\/plans\/(new|\d+)$/, async (id) => {
+page(/^\/plans\/(new|\d+)$/, async (id, q) => {
   const [plans, profiles, set] = await Promise.all([api('GET', '/api/plans'), api('GET', '/api/k6profiles'), api('GET', '/api/settings')]);
   const settings = set.settings;
   const isNew = id === 'new';
-  const plan = isNew ? {
+  const source = isNew && q.from ? plans.find((p) => String(p.id) === q.from) : null; // "Clone": a new plan prefilled from an existing one
+  const plan = source ? { ...source, name: `${source.name} (copy)` } : isNew ? {
     name: '', enabled: true,
     config: { urls: [], devices: ['moto-g-power', 'desktop-1350'], networks: ['slow-4g'], runs: 5, warmup: true, method: 'simulate', regions: ['local'], psi: { enabled: false, strategies: ['mobile'] }, crux: { enabled: false }, k6ProfileId: null },
-    schedule: { enabled: false, mode: 'interval', intervalMin: 60, times: ['09:00'], days: [], timezone: S.tz, missed: 'skip' },
+    schedule: newSchedule(),
   } : plans.find((p) => String(p.id) === id);
   if (!plan) throw new Error('Plan not found');
   const c = plan.config, sc = plan.schedule;
@@ -485,15 +511,7 @@ page(/^\/plans\/(new|\d+)$/, async (id) => {
     <fieldset><legend>Load test after the audits</legend><div class="fields"><div class="field"><label for="k6">Load test</label><select id="k6"><option value="">None</option>${profiles.map((p) => `<option value="${p.id}" ${c.k6ProfileId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><span class="hint">Runs last, alone, from this computer.</span></div></div></fieldset>
     <hr class="section-rule">
     <fieldset><legend>Schedule</legend>
-      <label class="check" style="margin-bottom:12px"><input type="checkbox" id="sched-on" ${sc.enabled ? 'checked' : ''}><span>Run on a schedule</span></label>
-      <div class="fields">
-        <div class="field"><label for="mode">Repeat</label><select id="mode"><option value="interval" ${sc.mode === 'interval' ? 'selected' : ''}>At a fixed interval</option><option value="times" ${sc.mode === 'times' ? 'selected' : ''}>At set times of day</option></select></div>
-        <div class="field" data-mode="interval"><label for="interval">Every</label><select id="interval">${P.intervals.map((m) => `<option value="${m}" ${sc.intervalMin === m ? 'selected' : ''}>${m < 60 ? `${m} minutes` : m === 60 ? 'hour' : m === 1440 ? 'day (at midnight)' : `${m / 60} hours`}</option>`).join('')}</select></div>
-        <div class="field" data-mode="times"><label for="times">Times (24-hour)</label><input type="text" id="times" value="${esc(sc.times.join(', '))}" placeholder="09:00, 15:00, 21:00"></div>
-        <div class="field"><label for="tz">Timezone</label><input type="text" id="tz" list="tz-list" value="${esc(sc.timezone)}"><datalist id="tz-list">${P.timezones.map((t) => `<option value="${esc(t)}">`).join('')}</datalist></div>
-        <div class="field"><label for="missed">If a run was missed (computer off)</label><select id="missed"><option value="skip" ${sc.missed === 'skip' ? 'selected' : ''}>Skip it</option><option value="catch-up" ${sc.missed === 'catch-up' ? 'selected' : ''}>Run the latest missed one at startup</option></select></div>
-      </div>
-      <div class="field"><label>Days</label><div class="row">${days.map((d, i) => `<label class="check"><input type="checkbox" name="day" value="${i}" ${!sc.days.length || sc.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('')}</div></div>
+      ${scheduleFields(sc)}
       <label class="check"><input type="checkbox" id="enabled" ${plan.enabled ? 'checked' : ''}><span>Plan is active<span class="hint">Turn off to stop scheduled runs without deleting the plan.</span></span></label>
     </fieldset>
     <div id="summary"></div>
@@ -515,14 +533,10 @@ page(/^\/plans\/(new|\d+)$/, async (id) => {
       crawl: { enabled: $('#cr-on').checked, depth: Number($('#cr-depth').value), maxPages: Number($('#cr-max').value), scope: $('#cr-scope').value,
         ignoreQuery: $('#cr-query').checked, respectRobots: $('#cr-robots').checked, exclude: $('#cr-ex').value.split('\n').map((x) => x.trim()).filter(Boolean) },
     },
-    schedule: {
-      enabled: $('#sched-on').checked, mode: $('#mode').value, intervalMin: Number($('#interval').value),
-      times: $('#times').value.split(/[\s,]+/).filter(Boolean), timezone: $('#tz').value.trim(), missed: $('#missed').value,
-      days: checked('day').length === 7 ? [] : checked('day').map(Number),
-    },
+    schedule: readSchedule(form),
   });
   const modeVis = () => {
-    $$('[data-mode]', form).forEach((el) => { el.hidden = el.dataset.mode !== $('#mode').value; });
+    scheduleVis(form);
     $$('[data-crawl]', form).forEach((el) => { el.hidden = !$('#cr-on').checked; });
   };
   const validate = debounce(async () => {
@@ -607,24 +621,26 @@ page(/^\/load$/, async () => {
   const [profiles, batches] = await Promise.all([api('GET', '/api/k6profiles'), api('GET', '/api/batches?kind=load&limit=30')]);
   view.innerHTML = `<div class="page-head"><div><h1>Load tests</h1><p>k6 sends many simulated users through a journey of requests and reports response times, errors and limits. Only test sites you own.</p></div>
     <a class="btn primary" href="#/load/new">New load test</a></div>
-  <section class="panel">${profiles.length ? `<div class="table-wrap"><table><thead><tr><th>Load test</th><th>Type</th><th class="num">Peak users</th><th class="num">Duration</th><th class="num">Peak requests/s</th><th>Limits</th><th></th></tr></thead><tbody>
+  <section class="panel">${profiles.length ? `<div class="table-wrap"><table><thead><tr><th>Load test</th><th>Type</th><th class="num">Peak users</th><th class="num">Duration</th><th class="num">Peak requests/s</th><th>Limits</th><th>Schedule</th><th>Next run</th><th></th></tr></thead><tbody>
     ${profiles.map((p) => `<tr><td><a href="#/load/${p.id}"><strong>${esc(p.name)}</strong></a><br><span class="faint small">${p.profile.journey.length} request${p.profile.journey.length > 1 ? 's' : ''} per journey, ${esc(shortUrl(p.profile.journey[0]?.url || ''))}</span></td>
       <td>${esc(S.presets.k6Types[p.profile.type]?.label)}</td><td class="num">${p.summary.peakVUs}</td><td class="num">${dur(p.summary.seconds)}</td><td class="num">${p.summary.peakRps ? Math.round(p.summary.peakRps) : 'depends on speed'}</td>
       <td>${p.errors.length ? `<span class="pill bad" title="${esc(p.errors.join(' '))}">Not ready</span>` : '<span class="pill ok">Within limits</span>'}</td>
-      <td class="num"><div class="row" style="justify-content:flex-end"><button class="small" data-act="run-load" data-id="${p.id}" data-name="${esc(p.name)}" data-users="${p.summary.peakVUs}" data-sec="${p.summary.seconds}" ${p.errors.length ? 'disabled' : ''}>Run</button><a class="btn small" href="#/load/${p.id}">Edit</a></div></td></tr>`).join('')}
+      <td>${esc(p.scheduleText)}</td><td>${p.nextRun ? fmtDate(p.nextRun) : '–'}</td>
+      <td class="num"><div class="row" style="justify-content:flex-end"><button class="small" data-act="run-load" data-id="${p.id}" data-name="${esc(p.name)}" data-users="${p.summary.peakVUs}" data-sec="${p.summary.seconds}" ${p.errors.length ? 'disabled' : ''}>Run</button><a class="btn small" href="#/load/${p.id}">Edit</a><a class="btn small" href="#/load/new?from=${p.id}" title="New load test with these settings">Clone</a></div></td></tr>`).join('')}
   </tbody></table></div>` : '<p class="empty"><strong>No load tests yet.</strong> Start with a Smoke test to check the journey works, then build up to Load and Stress.</p>'}</section>
   <section class="panel"><div class="panel-head"><h2>Recent load test runs</h2></div>${batchRows(batches)}</section>`;
   S.actions['run-load'] = (el) => runLoadAction(el);
   openBatchAction();
 }, '/load');
 
-page(/^\/load\/(new|\d+)$/, async (id) => {
+page(/^\/load\/(new|\d+)$/, async (id, q) => {
   const profiles = await api('GET', '/api/k6profiles');
   const isNew = id === 'new';
-  const rec = isNew ? { name: '', profile: { type: 'smoke', vus: 10, durationMin: 5, rampUpMin: 1, targetRps: 10, startRps: 1, maxRps: 100, thinkMin: 1, thinkMax: 3, p95Ms: 800, p99Ms: 1500, errorPct: 1, checksPct: 99, abortOnFail: false, timeoutSec: 30, headers: {}, journey: [{ name: 'Home', method: 'GET', url: '', expectStatus: 200, expectText: '', body: '' }] } }
+  const source = isNew && q.from ? profiles.find((p) => String(p.id) === q.from) : null; // "Clone"
+  const rec = source ? { ...source, name: `${source.name} (copy)` } : isNew ? { name: '', schedule: newSchedule(), profile: { type: 'smoke', vus: 10, durationMin: 5, rampUpMin: 1, targetRps: 10, startRps: 1, maxRps: 100, thinkMin: 1, thinkMax: 3, p95Ms: 800, p99Ms: 1500, errorPct: 1, checksPct: 99, abortOnFail: false, timeoutSec: 30, headers: {}, journey: [{ name: 'Home', method: 'GET', url: '', expectStatus: 200, expectText: '', body: '' }] } }
     : profiles.find((p) => String(p.id) === id);
   if (!rec) throw new Error('Load test not found');
-  const p = rec.profile;
+  const p = rec.profile, sc = rec.schedule || newSchedule();
   const T = S.presets.k6Types;
   const num = (key, label, hint, types, step = 'any') => `<div class="field" ${types ? `data-types="${types}"` : ''}><label for="k-${key}">${label}</label><input type="number" id="k-${key}" step="${step}" min="0" value="${esc(p[key])}">${hint ? `<span class="hint">${hint}</span>` : ''}</div>`;
   const stepRow = (st, i) => `<div class="journey-row" data-row="${i}">
@@ -664,6 +680,11 @@ page(/^\/load\/(new|\d+)$/, async (id) => {
     </div></fieldset>
     <div class="field"><label for="k-headers">Extra headers (optional)</label><textarea id="k-headers" placeholder="Authorization: Bearer test-token&#10;Accept-Language: en">${esc(Object.entries(p.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n'))}</textarea><span class="hint">One per line, as Name: value. Stored in the database in plain text, so use test credentials only.</span></div>
     <label class="check" style="margin:6px 0 14px"><input type="checkbox" id="k-perm" ${p.permission ? 'checked' : ''}><span><strong>I own these sites or have permission to load test them</strong><span class="hint">Load tests send heavy traffic. Running one against a site without permission can take it down and may be illegal. Required before the test can be saved or run.</span></span></label>
+    <hr class="section-rule">
+    <fieldset><legend>Schedule</legend>
+      ${scheduleFields(sc)}
+      <p class="hint">A scheduled load test runs on its own, without a plan, and sends this traffic unattended. Keep it small, and only against sites you own.</p>
+    </fieldset>
     <div id="k-summary"></div>
     <div class="form-foot"><button class="primary" type="submit">${isNew ? 'Create load test' : 'Save load test'}</button><a class="btn" href="#/load">Cancel</a>${isNew ? '' : '<span class="spacer"></span><button type="button" class="danger" data-act="delete">Delete load test</button>'}</div>
   </form>`;
@@ -675,20 +696,22 @@ page(/^\/load\/(new|\d+)$/, async (id) => {
     const headers = {};
     for (const line of $('#k-headers').value.split('\n')) { const i = line.indexOf(':'); if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
     const n = (k) => Number($(`#k-${k}`).value);
-    return { name: $('#k-name').value, profile: { type, vus: ['constant-rate', 'breakpoint'].includes(type) ? n('vus2') : n('vus'), durationMin: n('durationMin'), rampUpMin: n('rampUpMin'), targetRps: n('targetRps'), startRps: n('startRps'), maxRps: n('maxRps'), thinkMin: n('thinkMin'), thinkMax: n('thinkMax'), p95Ms: n('p95Ms'), p99Ms: n('p99Ms'), errorPct: n('errorPct'), checksPct: n('checksPct'), timeoutSec: n('timeoutSec'), abortOnFail: $('#k-abort').checked, permission: $('#k-perm').checked, headers, journey: readSteps() } };
+    return { name: $('#k-name').value, schedule: readSchedule(form), profile: { type, vus: ['constant-rate', 'breakpoint'].includes(type) ? n('vus2') : n('vus'), durationMin: n('durationMin'), rampUpMin: n('rampUpMin'), targetRps: n('targetRps'), startRps: n('startRps'), maxRps: n('maxRps'), thinkMin: n('thinkMin'), thinkMax: n('thinkMax'), p95Ms: n('p95Ms'), p99Ms: n('p99Ms'), errorPct: n('errorPct'), checksPct: n('checksPct'), timeoutSec: n('timeoutSec'), abortOnFail: $('#k-abort').checked, permission: $('#k-perm').checked, headers, journey: readSteps() } };
   };
   const typeVis = () => {
     const t = $('#k-type').value;
     $('#type-help').textContent = T[t].help;
     $$('[data-types]', form).forEach((el) => { el.hidden = !el.dataset.types.split(',').includes(t); });
     $('#vus-hint').textContent = t === 'stress' ? 'Target users. Stress steps through 50%, 100%, 150% and 200% of this.' : t === 'spike' ? 'Users at the top of the spike. The baseline is 10% of this.' : 'Users at full load.';
+    scheduleVis(form);
   };
   const validate = debounce(async () => {
-    const gen = S.gen;
-    const v = await api('POST', '/api/k6profiles/validate', { profile: body().profile }).catch(() => null);
+    const b = body(), gen = S.gen;
+    const v = await api('POST', '/api/k6profiles/validate', { profile: b.profile, schedule: b.schedule }).catch(() => null);
     if (!v || gen !== S.gen) return;
-    $('#k-summary').innerHTML = `<div class="notice ${v.errors.length ? 'bad' : ''}"><strong>Peaks at ${v.summary.peakVUs} users for about ${dur(v.summary.seconds)}${v.summary.peakRps ? `, up to ${Math.round(v.summary.peakRps)} requests per second` : ''}.</strong>
-      ${v.errors.length ? `<ul>${v.errors.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ' Within your safety limits.'}</div>`;
+    $('#k-summary').innerHTML = `<div class="notice ${v.errors.length ? 'bad' : v.warnings?.length ? 'warn' : ''}"><strong>Peaks at ${v.summary.peakVUs} users for about ${dur(v.summary.seconds)}${v.summary.peakRps ? `, up to ${Math.round(v.summary.peakRps)} requests per second` : ''}.</strong>
+      ${esc(v.scheduleText)}${b.schedule.enabled && v.nextRun ? `, next at ${fmtDate(v.nextRun)}` : ''}.
+      ${[...v.errors, ...(v.warnings || [])].length ? `<ul>${[...v.errors, ...(v.warnings || [])].map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ' Within your safety limits.'}</div>`;
   });
   form.addEventListener('input', () => { typeVis(); validate(); });
   typeVis(); validate();

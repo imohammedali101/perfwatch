@@ -70,3 +70,12 @@ test('url helpers', () => {
   assert.equal(isAllowedHost('https://a.test.evil/', ['a.test']), false);
   assert.equal(isAllowedHost('https://evila.test/', ['*.a.test']), false);
 });
+
+test('a schedule with every weekday unticked is an error; all seven days are stored as "every day"', () => {
+  const S = { defaultTimezone: 'UTC' };
+  assert.match(normalizeSchedule({ enabled: true, days: [] }, S).errors.join(), /at least one day/);
+  assert.deepEqual(normalizeSchedule({ enabled: false, days: [] }, S).errors, []);
+  assert.deepEqual(normalizeSchedule({ enabled: true }, S).errors, []); // omitted = every day (API clients, the CLI)
+  assert.deepEqual(normalizeSchedule({ enabled: true, days: [0, 1, 2, 3, 4, 5, 6] }, S).schedule.days, []);
+  assert.deepEqual(normalizeSchedule({ enabled: true, days: [1, 3] }, S).schedule.days, [1, 3]);
+});

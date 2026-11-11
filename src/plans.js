@@ -75,10 +75,12 @@ export function normalizeSchedule(input = {}, settings) {
   const times = [...new Set((input.times || []).map((t) => String(t).trim()).filter(Boolean))];
   for (const t of times) if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) errors.push(`"${t}" is not a time in HH:MM (24-hour) format.`);
   if (mode === 'times' && !times.length) errors.push('Add at least one time of day, for example 09:00.');
+  // Omitted days mean every day (API clients, the CLI). An explicit empty list is a form with every weekday unticked.
   const days = [...new Set((input.days || []).map(Number).filter((d) => d >= 0 && d <= 6))].sort();
+  if (input.enabled && Array.isArray(input.days) && !input.days.length) errors.push('Choose at least one day.');
   return {
     errors,
-    schedule: { enabled: !!input.enabled, mode, intervalMin, times: times.sort(), days, timezone: tz, missed: input.missed === 'catch-up' ? 'catch-up' : 'skip' },
+    schedule: { enabled: !!input.enabled, mode, intervalMin, times: times.sort(), days: days.length === 7 ? [] : days, timezone: tz, missed: input.missed === 'catch-up' ? 'catch-up' : 'skip' },
   };
 }
 

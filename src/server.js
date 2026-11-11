@@ -85,6 +85,12 @@ function settingsOut() {
   return { ...rest, googleApiKeySet: !!googleApiKey, googleApiKeyFromEnv: !!process.env.GOOGLE_API_KEY, usageToday: { psi: usage('psi'), crux: usage('crux') }, localConfigPath: LOCAL_CONFIG_PATH };
 }
 
+// The labels the Settings page shows, so an error names the field the way the user sees it.
+const SETTING_LABELS = {
+  psiDailyBudget: 'PSI calls per day', cruxDailyBudget: 'CrUX calls per day', cruxCacheHours: 'Reuse CrUX data for (hours)', lighthouseTimeoutSec: 'Time limit per run (seconds)',
+  unstableCvPct: 'Unstable when runs vary more than (%)', k6MaxVUs: 'Most virtual users', k6MaxDurationMin: 'Longest test (minutes)', k6MaxRps: 'Most requests per second',
+  retentionDays: 'Keep raw run files for (days)', logRetentionDays: 'Keep logs for (days)', backupKeep: 'Daily backups to keep', minFreeDiskMB: 'Stop when free disk falls below (MB)',
+};
 function cleanSettings(body) {
   const out = {};
   const numKeys = { psiDailyBudget: [0, 25000], cruxDailyBudget: [0, 100000], cruxCacheHours: [1, 168], lighthouseTimeoutSec: [30, 600], k6MaxVUs: [1, 100000],
@@ -92,7 +98,7 @@ function cleanSettings(body) {
   for (const [k, [lo, hi]] of Object.entries(numKeys)) {
     if (body[k] === undefined) continue;
     const n = Number(body[k]);
-    if (!Number.isFinite(n) || n < lo || n > hi) throw bad(`${k} must be between ${lo} and ${hi}`);
+    if (!Number.isFinite(n) || n < lo || n > hi) throw bad(`${SETTING_LABELS[k] || k} must be between ${lo} and ${hi}.`);
     out[k] = n;
   }
   // Settings that start programs on this machine are file-only (see db.js LOCAL_KEYS).
@@ -142,13 +148,18 @@ function status() {
     };
   }
   const nextRuns = scheduledJobs().map((j) => ({ planId: j.planId, profileId: j.profileId, name: j.name, at: nextRun(j.slotKey, j.sched) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
+  // Slots skipped because the previous batch was still busy: shown on Overview, so a plan that cannot keep up is noticed.
+  const since = new Date(Date.now() - 86400e3).toISOString();
+  const byName = all("SELECT name, COUNT(*) AS n FROM batches WHERE status = 'skipped' AND created_at >= ? GROUP BY plan_id, profile_id, name ORDER BY n DESC LIMIT 5", since);
   return {
     now: now(), lighthouse: LH_VERSION, paused: getSettings().paused, timezone: getSettings().defaultTimezone, errors: errorStats(),
     runner: { busy: st.busy, stalledSec: running ? stallSeconds(progress, stepTool, getSettings()) : 0 },
     current,
     queue: all("SELECT id, name, kind, trigger, created_at FROM batches WHERE status = 'queued' ORDER BY id"),
     nextRuns,
-    recent: all("SELECT * FROM batches WHERE status NOT IN ('queued', 'running') ORDER BY id DESC LIMIT 12").map(batchSummary),
+    skipped: { total: get("SELECT COUNT(*) AS n FROM batches WHERE status = 'skipped' AND created_at >= ?", since).n, byName: byName.map((r) => ({ name: r.name, n: r.n })) },
+    // Skipped slots are counted above, not listed here, so they cannot push the real batches off the page.
+    recent: all("SELECT * FROM batches WHERE status NOT IN ('queued', 'running', 'skipped') ORDER BY id DESC LIMIT 12").map(batchSummary),
   };
 }
 
