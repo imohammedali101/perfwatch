@@ -22,16 +22,20 @@ before(async () => {
 after(async () => { await srv?.stop(); });
 
 test('backup keeps the server responsive, even with writes during it, and produces a valid complete copy', async () => {
-  let stop = false, stall = 0, writes = 0;
-  const poll = (async () => { while (!stop) { const t = performance.now(); await srv.api('GET', '/api/health', undefined, { auth: false }); stall = Math.max(stall, performance.now() - t); await new Promise((r) => setTimeout(r, 10)); } })();
+  let stop = false, stall = 0, writes = 0, answered = 0;
+  const poll = (async () => { while (!stop) { const t = performance.now(); await srv.api('GET', '/api/health', undefined, { auth: false }); answered++; stall = Math.max(stall, performance.now() - t); await new Promise((r) => setTimeout(r, 10)); } })();
   const writer = (async () => { while (!stop) { await srv.api('PUT', '/api/settings', { psiDailyBudget: 10 + (writes++ % 5) }); } })();
   const t0 = performance.now();
   const r = await srv.api('POST', '/api/backup', {});
   const ms = performance.now() - t0;
   stop = true; await Promise.all([poll, writer]);
   assert.equal(r.status, 200, r.text);
-  console.log(`backup of ${(fs.statSync(path.join(TEST_DATA, 'perfwatch.db')).size / 1048576).toFixed(0)} MB: ${Math.round(ms)} ms, longest freeze ${Math.round(stall)} ms, ${writes} writes during it`);
-  assert.ok(stall < 150, `the server froze for ${Math.round(stall)} ms during the backup`);
+  console.log(`backup of ${(fs.statSync(path.join(TEST_DATA, 'perfwatch.db')).size / 1048576).toFixed(0)} MB: ${Math.round(ms)} ms, longest freeze ${Math.round(stall)} ms, ${answered} answers and ${writes} writes during it`);
+  // A blocking backup (VACUUM INTO) answers about once; an incremental one answers dozens of times. The strict freeze budget
+  // lives in test/perf/scale.test.js, which runs alone: this file shares the machine with process-spawning tests, and a
+  // wall-clock limit here failed once at 438 ms on contention while the same code measures 75-98 ms alone.
+  assert.ok(answered >= 8, `the server answered only ${answered} time(s) during a ${Math.round(ms)} ms backup, so the backup blocked it`);
+  assert.ok(stall < 1000, `the server froze for ${Math.round(stall)} ms during the backup`);
   const copy = new DatabaseSync(r.json.file, { readOnly: true });
   assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.equal(copy.prepare('SELECT COUNT(*) n FROM batches').get().n, batches);

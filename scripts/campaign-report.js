@@ -84,6 +84,9 @@ function soakFindings(p) {
 
 const RULES = { accuracy: accuracyFindings, endurance: enduranceFindings, k6: k6Findings, faults: faultFindings, soak: soakFindings };
 
+/** A smoke run that only fails on its (meaningless at that size) statistics is a success; anything unproven is not. */
+export const exitCodeFor = (verdict) => (verdict === 'ALL PASSED' || verdict === 'SMOKE OK' ? 0 : 1);
+
 /** @returns {{ markdown: string, findings: object[], verdict: string }} */
 export function buildReport({ env, phases, startedAt, finishedAt, mode }) {
   const findings = [];

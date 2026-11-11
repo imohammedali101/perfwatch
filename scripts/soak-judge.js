@@ -17,14 +17,21 @@ export function theilSenPerHour(rows, key, maxPoints = 240) {
   return { abs, rel: level ? abs / level : 0 };
 }
 
-/** The largest rise between consecutive samples, if it is big enough to explain a jump in a chart. */
+/**
+ * The largest rise between consecutive samples, if it is big enough to explain a jump in a chart.
+ * `spike` is true when the following samples are back near the level before the jump (a short-lived allocation,
+ * which the allocator hands back), false when they stay up (a step) or when there is too little data after it to tell.
+ */
 export function largestStep(rows, key, minRelative = 0.05) {
   let best = null;
   for (let i = 1; i < rows.length; i++) {
     const d = rows[i][key] - rows[i - 1][key];
     if (!best || d > best.mb) best = { minute: rows[i].minute, mb: d, at: i };
   }
-  return best && best.mb / (rows[best.at - 1][key] || 1) >= minRelative ? best : null;
+  if (!best || best.mb / (rows[best.at - 1][key] || 1) < minRelative) return null;
+  const after = rows.slice(best.at + 1, best.at + 6).map((r) => r[key]).filter(Number.isFinite).sort((a, b) => a - b);
+  best.spike = after.length >= 3 && Math.abs(after[Math.floor(after.length / 2)] - rows[best.at - 1][key]) < 0.25 * best.mb;
+  return best;
 }
 
 const LIMIT = 0.01; // 1 % per hour
@@ -71,7 +78,9 @@ export function judgeMemory(rows) {
   check('retained_mb', 'retained memory after garbage collection');
   check('heap_mb', 'JS heap');
   if (rss?.step && !fails.length) {
-    notes.push(`process memory stepped up ${rss.step.mb.toFixed(1)} MB at minute ${rss.step.minute}, then stayed level (${rss.abs.toFixed(2)} MB/h worst side). A one-off step, not growth.`);
+    notes.push(rss.step.spike
+      ? `process memory spiked ${rss.step.mb.toFixed(1)} MB at minute ${rss.step.minute} and returned to its earlier level (${rss.abs.toFixed(2)} MB/h worst side). A short-lived allocation, not growth.`
+      : `process memory stepped up ${rss.step.mb.toFixed(1)} MB at minute ${rss.step.minute}, then stayed level (${rss.abs.toFixed(2)} MB/h worst side). A one-off step, not growth.`);
   }
   return { fails, notes };
 }

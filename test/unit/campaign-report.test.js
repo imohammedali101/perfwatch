@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildReport } from '../../scripts/campaign-report.js';
+import { buildReport, exitCodeFor } from '../../scripts/campaign-report.js';
 
 const base = { startedAt: '2026-10-17T02:00:00Z', finishedAt: '2026-10-17T05:50:00Z', env: { Node: 'v24' } };
 const aa = (alarms) => Object.fromEntries(['score', 'lcp', 'tbt'].map((m) => [m, { pairs: 60, alarms: m === 'lcp' ? alarms : 0, p95Diff: m === 'lcp' ? 230 : 3 }]));
@@ -59,4 +59,10 @@ test('a smoke run only fails on phases that did not run or on the non-statistica
   assert.ok(!ok.findings.some((f) => /per user/.test(f.title)), 'two users must not produce a per-user memory finding');
   const failed = buildReport({ ...base, mode: 'smoke', phases: [...phases, { id: 'faults', name: 'Faults', status: 'FAIL', seconds: 1, json: { checks: [{ name: 'x', pass: false, detail: 'd' }] } }] });
   assert.equal(failed.verdict, 'ATTENTION NEEDED');
+});
+
+test('the exit code follows the verdict: success for ALL PASSED and SMOKE OK, failure for everything else', () => {
+  assert.equal(exitCodeFor('ALL PASSED'), 0);
+  assert.equal(exitCodeFor('SMOKE OK'), 0);
+  for (const v of ['ATTENTION NEEDED', 'INCONCLUSIVE', 'IN PROGRESS']) assert.equal(exitCodeFor(v), 1, v);
 });

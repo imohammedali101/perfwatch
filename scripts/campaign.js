@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildReport } from './campaign-report.js';
+import { buildReport, exitCodeFor } from './campaign-report.js';
 import { killTree } from '../src/util.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -133,4 +133,4 @@ log(`Campaign finished: ${rep.verdict}; ${rep.findings.filter((f) => f.severity 
 log(`Report: ${path.join(OUT, 'report.md')}`);
 fs.writeFileSync(path.join(OUT, 'summary.json'), JSON.stringify({ startedAt, finishedAt: new Date().toISOString(), verdict: rep.verdict, phases: results.map(({ id, status, seconds }) => ({ id, status, seconds })) }, null, 2));
 stopAwake();
-process.exit(rep.verdict === 'ALL PASSED' ? 0 : 1);
+process.exit(exitCodeFor(rep.verdict));

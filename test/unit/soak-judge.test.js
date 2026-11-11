@@ -94,3 +94,18 @@ test('a dashboard that really leaks (growing ceiling, listeners or heap) is caug
   assert.match(judgeDashboard(grow((r, x) => ({ ...r, dash_heap_mb: r.dash_heap_mb + x * 20 }))).fails.join(), /JS heap keeps growing/);
   assert.match(judgeDashboard(rows.map((r, i) => (i === rows.length - 1 ? { ...r, dash_errors: 2 } : r))).fails.join(), /2 console error/);
 });
+
+// The real verification hour: process memory read 93 MB, then 114 MB for one sample, then 95 MB again (retained memory flat at 18 MB).
+// That is a short-lived allocation, not a step up, and the note must not say the memory stepped up and stayed there.
+test('a one-sample spike that returns to its level is reported as a spike, not as a step up', () => {
+  const r = judgeMemory(csv('soak-spike-1h.csv'));
+  assert.deepEqual(r.fails, []);
+  assert.match(r.notes.join(' '), /process memory spiked 2\d\.\d MB at minute 50 and returned to its earlier level/);
+  assert.doesNotMatch(r.notes.join(' '), /stepped up/);
+});
+
+test('a step that stays is still reported as a step, and the real 6-hour run keeps its wording', () => {
+  const series = Array.from({ length: 240 }, (_, i) => ({ minute: i, rss_mb: i < 150 ? 80 : 90 }));
+  assert.match(judgeMemory(series).notes.join(' '), /stepped up 10\.0 MB at minute 150, then stayed level/);
+  assert.match(judgeMemory(real).notes[0], /stepped up 6\.\d MB at minute 197, then stayed level/);
+});
