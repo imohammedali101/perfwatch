@@ -9,9 +9,9 @@ import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, e
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS } from './presets.js';
 import { normalizePlan, normalizeSchedule, describeSchedule, INTERVALS, validTimezone } from './plans.js';
 import { normalizeProfile, buildPlan } from './tools/k6.js';
-import { queuePlan, queueLoad, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
+import { queuePlan, queueLoad, activeBatchFor, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { startScheduler, nextRun } from './scheduler.js';
+import { startScheduler, scheduledJobs, nextRun } from './scheduler.js';
 import { buildReport, buildCsv, buildCompareReport, csvFromMeasurements } from './reports.js';
 import { startMaintenance, backupNow, storageInfo, importBundle } from './maintenance.js';
 import { safeRmSync } from './util.js';
@@ -62,9 +62,10 @@ function planOut(p) {
     nextRun: p.enabled ? nextRun(p.id, schedule) : null, totalRuns: est.totalRuns, estMin: est.estMin, upTo: est.upTo, created_at: p.created_at, updated_at: p.updated_at };
 }
 function profileOut(p) {
-  const profile = parse(p.config);
+  const profile = parse(p.config), schedule = parse(p.schedule) || normalizeSchedule({}, getSettings()).schedule;
   const { errors, plan } = buildPlan(normalizeProfile(profile), getSettings());
-  return { id: p.id, name: p.name, profile, errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps } };
+  return { id: p.id, name: p.name, profile, errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps },
+    schedule, enabled: !!schedule.enabled, scheduleText: describeSchedule(schedule), nextRun: schedule.enabled ? nextRun(`k6:${p.id}`, schedule) : null };
 }
 function batchSummary(b) {
   const st = all('SELECT tool, status, runs_total, runs_done, runs_failed FROM steps WHERE batch_id = ?', b.id);
@@ -140,8 +141,7 @@ function status() {
       attempts: all("SELECT step_id, run_index, warmup, ok FROM measurements WHERE batch_id = ? AND tool = 'lighthouse' ORDER BY id", running.id),
     };
   }
-  const plans = all('SELECT * FROM plans WHERE enabled = 1');
-  const nextRuns = plans.map((p) => ({ planId: p.id, name: p.name, at: nextRun(p.id, parse(p.schedule)) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
+  const nextRuns = scheduledJobs().map((j) => ({ planId: j.planId, profileId: j.profileId, name: j.name, at: nextRun(j.slotKey, j.sched) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
   return {
     now: now(), lighthouse: LH_VERSION, paused: getSettings().paused, timezone: getSettings().defaultTimezone, errors: errorStats(),
     runner: { busy: st.busy, stalledSec: running ? stallSeconds(progress, stepTool, getSettings()) : 0 },
@@ -186,20 +186,28 @@ route('POST', '/api/plans', ({ body }) => savePlan(body));
 route('PUT', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); return savePlan(body, id); });
 route('PATCH', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); run('UPDATE plans SET enabled = ?, updated_at = ? WHERE id = ?', body.enabled ? 1 : 0, now(), id); return planOut(get('SELECT * FROM plans WHERE id = ?', id)); });
 route('DELETE', '/api/plans/:id', ({ params }) => { run('DELETE FROM plans WHERE id = ?', int(params.id)); return { ok: true }; });
-route('POST', '/api/plans/:id/run', ({ params }) => ({ batchId: queuePlan(int(params.id), 'manual') }));
+// A second Run now while the first batch is still waiting or running reports that batch instead of stacking another.
+route('POST', '/api/plans/:id/run', ({ params }) => { const id = int(params.id); const busy = activeBatchFor({ planId: id }); return busy ? { batchId: busy.id, alreadyQueued: true } : { batchId: queuePlan(id, 'manual') }; });
 
 route('GET', '/api/k6profiles', () => all('SELECT * FROM k6_profiles ORDER BY id').map(profileOut));
 const saveProfile = (body, id) => {
+  const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
   if (!name) throw bad('Give the load test a name.');
   const profile = normalizeProfile(body.profile || {});
-  const { errors } = buildPlan(profile, getSettings());
+  const sc = normalizeSchedule(body.schedule || {}, s);
+  const errors = [...buildPlan(profile, s).errors, ...sc.errors];
   if (errors.length) throw bad(errors[0], errors);
-  if (id) run('UPDATE k6_profiles SET name = ?, config = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(profile), now(), id);
-  else id = Number(run('INSERT INTO k6_profiles(name, config, created_at, updated_at) VALUES (?, ?, ?, ?)', name, JSON.stringify(profile), now(), now()).lastInsertRowid);
+  if (id) run('UPDATE k6_profiles SET name = ?, config = ?, schedule = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(profile), JSON.stringify(sc.schedule), now(), id);
+  else id = Number(run('INSERT INTO k6_profiles(name, config, schedule, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', name, JSON.stringify(profile), JSON.stringify(sc.schedule), now(), now()).lastInsertRowid);
   return profileOut(get('SELECT * FROM k6_profiles WHERE id = ?', id));
 };
-route('POST', '/api/k6profiles/validate', ({ body }) => { const { errors, plan } = buildPlan(normalizeProfile(body.profile || {}), getSettings()); return { errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps } }; });
+route('POST', '/api/k6profiles/validate', ({ body }) => {
+  const s = getSettings();
+  const { errors, plan } = buildPlan(normalizeProfile(body.profile || {}), s);
+  const sc = normalizeSchedule(body.schedule || {}, s);
+  return { errors: [...errors, ...sc.errors], summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps }, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun('k6:0', sc.schedule) };
+});
 route('POST', '/api/k6profiles', ({ body }) => saveProfile(body));
 route('PUT', '/api/k6profiles/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM k6_profiles WHERE id = ?', id)) throw new HttpError(404, 'Load test profile not found'); return saveProfile(body, id); });
 route('DELETE', '/api/k6profiles/:id', ({ params }) => {
@@ -208,7 +216,7 @@ route('DELETE', '/api/k6profiles/:id', ({ params }) => {
   if (used.length) throw bad(`Used by plan "${used[0].name}". Remove it from the plan first.`);
   run('DELETE FROM k6_profiles WHERE id = ?', id); return { ok: true };
 });
-route('POST', '/api/k6profiles/:id/run', ({ params }) => ({ batchId: queueLoad(int(params.id), 'manual') }));
+route('POST', '/api/k6profiles/:id/run', ({ params }) => { const id = int(params.id); const busy = activeBatchFor({ profileId: id }); return busy ? { batchId: busy.id, alreadyQueued: true } : { batchId: queueLoad(id, 'manual') }; });
 
 route('GET', '/api/batches', ({ query }) => {
   const where = [], args = [];

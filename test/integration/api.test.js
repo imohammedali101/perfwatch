@@ -158,3 +158,35 @@ test('two servers starting at the same moment: exactly one wins', async () => {
   const afterKill = await startServer({ dataDir });
   await afterKill.stop();
 });
+
+test('a load test can run on its own schedule: validate and save return the schedule, status lists its next run', async () => {
+  const body = { name: 'Nightly smoke', profile: { type: 'smoke', permission: true, journey: [{ name: 'Home', url: 'https://site.test/' }] }, schedule: { enabled: true, mode: 'times', times: ['09:00'], timezone: 'UTC' } };
+  const v = await srv.api('POST', '/api/k6profiles/validate', body);
+  assert.equal(v.status, 200, v.text);
+  assert.match(v.json.scheduleText, /Daily at 09:00/);
+  assert.ok(v.json.nextRun);
+  const r = await srv.api('POST', '/api/k6profiles', body);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual([r.json.enabled, r.json.scheduleText], [true, 'Daily at 09:00 (UTC)']);
+  assert.ok(r.json.nextRun);
+  const st = (await srv.api('GET', '/api/status')).json;
+  assert.ok(st.nextRuns.some((n) => n.profileId === r.json.id && n.name === 'Nightly smoke'));
+  const bad = await srv.api('POST', '/api/k6profiles', { ...body, schedule: { enabled: true, mode: 'times', times: ['25:00'] } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /HH:MM/);
+  const listed = (await srv.api('GET', '/api/k6profiles')).json.find((p) => p.id === r.json.id);
+  assert.equal(listed.schedule.enabled, true);
+});
+
+test('Run now twice queues once and reports the batch that is already waiting', async () => {
+  const plan = (await srv.api('POST', '/api/plans', { name: 'Twice', config: { urls: ['https://site.test/'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 1 }, schedule: {} })).json.plan;
+  const first = (await srv.api('POST', `/api/plans/${plan.id}/run`, {})).json;
+  const second = (await srv.api('POST', `/api/plans/${plan.id}/run`, {})).json;
+  assert.deepEqual(second, { batchId: first.batchId, alreadyQueued: true });
+  await srv.api('POST', `/api/batches/${first.batchId}/cancel`, {});
+  const prof = (await srv.api('POST', '/api/k6profiles', { name: 'Twice load', profile: { type: 'smoke', permission: true, journey: [{ name: 'Home', url: 'https://site.test/' }] } })).json;
+  const l1 = (await srv.api('POST', `/api/k6profiles/${prof.id}/run`, {})).json;
+  const l2 = (await srv.api('POST', `/api/k6profiles/${prof.id}/run`, {})).json;
+  assert.deepEqual(l2, { batchId: l1.batchId, alreadyQueued: true });
+  await srv.api('POST', `/api/batches/${l1.batchId}/cancel`, {});
+});

@@ -1,5 +1,5 @@
 import { all, get, run, now, parse, log, getSettings } from './db.js';
-import { queuePlan } from './runner.js';
+import { queuePlan, queueLoad, activeBatchFor } from './runner.js';
 
 const fmtCache = new Map();
 function partsIn(ts, timeZone) {
@@ -59,17 +59,30 @@ export function nextRun(planId, sched, from = Date.now()) {
   return memo.map.get(key);
 }
 
-function enqueue(plan, slotId, trigger) {
+/**
+ * Everything that runs on a schedule: enabled plans, and load tests with a schedule of their own.
+ * A load test's slot key is prefixed ("k6:5"), so its slot ids can never collide with a plan's.
+ */
+export function scheduledJobs() {
+  const jobs = [];
+  for (const p of all('SELECT id, name, schedule FROM plans WHERE enabled = 1')) jobs.push({ kind: 'audit', planId: p.id, profileId: null, name: p.name, slotKey: p.id, sched: parse(p.schedule) });
+  for (const p of all('SELECT id, name, schedule FROM k6_profiles WHERE schedule IS NOT NULL')) jobs.push({ kind: 'load', planId: null, profileId: p.id, name: p.name, slotKey: `k6:${p.id}`, sched: parse(p.schedule) });
+  return jobs.filter((j) => j.sched?.enabled);
+}
+
+/** Queues one slot of a job, or records it as skipped when the job's previous batch is still queued or running. */
+export function enqueue(job, slotId, trigger) {
   if (get('SELECT 1 FROM batches WHERE slot_id = ?', slotId)) return;
-  const busy = get("SELECT id FROM batches WHERE plan_id = ? AND status IN ('queued', 'running') LIMIT 1", plan.id);
+  const busy = activeBatchFor(job);
   if (busy) {
     // Record the skip so reports can show planned versus completed batches honestly.
-    run(`INSERT OR IGNORE INTO batches(plan_id, name, kind, trigger, slot_id, status, config, error, created_at, finished_at)
-      VALUES (?, ?, 'audit', ?, ?, 'skipped', '{}', ?, ?, ?)`, plan.id, plan.name, trigger, slotId, `Skipped: batch #${busy.id} for this plan was still queued or running`, now(), now());
-    log(busy.id, 'warn', `Scheduled slot ${slotId} skipped because this plan was still busy`);
+    run(`INSERT OR IGNORE INTO batches(plan_id, profile_id, name, kind, trigger, slot_id, status, config, error, created_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'skipped', '{}', ?, ?, ?)`, job.planId ?? null, job.profileId ?? null, job.name, job.kind, trigger, slotId,
+    `Skipped: batch #${busy.id} for this ${job.kind === 'load' ? 'load test' : 'plan'} was still queued or running`, now(), now());
+    log(busy.id, 'warn', `Scheduled slot ${slotId} skipped because this ${job.kind === 'load' ? 'load test' : 'plan'} was still busy`);
     return;
   }
-  const id = queuePlan(plan.id, trigger, slotId);
+  const id = job.kind === 'load' ? queueLoad(job.profileId, trigger, slotId) : queuePlan(job.planId, trigger, slotId);
   if (id) log(id, 'info', `Queued by schedule (${slotId})`);
 }
 
@@ -81,31 +94,28 @@ function tick() {
   const to = Math.floor(nowMs / 60000);
   lastTick = nowMs;
   if (getSettings().paused) return;
-  const plans = all('SELECT * FROM plans WHERE enabled = 1');
+  const jobs = scheduledJobs();
   // Look back at most 10 minutes, so a sleeping laptop does not trigger a burst of runs.
   for (let m = Math.max(from, to - 9); m <= to; m++) {
-    for (const plan of plans) {
-      const sched = parse(plan.schedule);
-      if (!sched?.enabled) continue;
-      const slot = slotFor(plan.id, sched, m * 60000);
-      if (slot) enqueue(plan, slot, 'schedule');
+    for (const job of jobs) {
+      const slot = slotFor(job.slotKey, job.sched, m * 60000);
+      if (slot) enqueue(job, slot, 'schedule');
     }
   }
 }
 
-/** Plans set to "catch up" get one run for the most recent missed slot in the last 24 hours. */
+/** Plans and load tests set to "catch up" get one run for the most recent missed slot in the last 24 hours. */
 function catchUp() {
   if (getSettings().paused) return;
-  for (const plan of all('SELECT * FROM plans WHERE enabled = 1')) {
-    const sched = parse(plan.schedule);
-    if (!sched?.enabled || sched.missed !== 'catch-up') continue;
+  for (const job of scheduledJobs()) {
+    if (job.sched.missed !== 'catch-up') continue;
     const nowMin = Math.floor(Date.now() / 60000);
     for (let m = nowMin; m > nowMin - 1440; m--) {
-      const slot = slotFor(plan.id, sched, m * 60000);
+      const slot = slotFor(job.slotKey, job.sched, m * 60000);
       if (!slot) continue;
       if (!get('SELECT 1 FROM batches WHERE slot_id = ?', slot)) {
-        log(null, 'info', `Catching up missed slot ${slot} for plan "${plan.name}"`);
-        enqueue(plan, slot, 'catch-up');
+        log(null, 'info', `Catching up missed slot ${slot} for "${job.name}"`);
+        enqueue(job, slot, 'catch-up');
       }
       break;
     }

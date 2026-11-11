@@ -36,7 +36,7 @@ test('v1 → v2 moves executables to local-config.json, keeps other settings, ba
   const r = open(dir);
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout.trim().split('\n').pop());
-  assert.equal(out.v, '3');
+  assert.equal(out.v, '4');
   assert.equal(out.s.k6Path, '/opt/k6');
   assert.equal(out.s.regions[0].id, 'vpn-nl');
   assert.equal(out.s.psiDailyBudget, 7);
@@ -53,7 +53,7 @@ test('a fresh database ends up at the current version without a backup', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perfwatch-mig-'));
   const r = open(dir);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).v, '3');
+  assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).v, '4');
   assert.deepEqual(fs.readdirSync(path.join(dir, 'backups')), []);
 });
 
@@ -78,4 +78,17 @@ test('v2 → v3 adds the time index to a database that already holds data, and k
   assert.ok(fs.readdirSync(path.join(dir, 'backups')).some((f) => f.startsWith('pre-migration-v2-')), 'a backup is taken before upgrading data');
   const plan = check.prepare("EXPLAIN QUERY PLAN SELECT m.id FROM measurements m WHERE m.tool = 'lighthouse' AND m.created_at >= '2026-01-01'").all().map((x) => x.detail).join(' ');
   assert.match(plan, /idx_meas_tool_time/);
+});
+
+test('v3 → v4 gives load tests a schedule column and keeps the saved load tests', () => {
+  const dir = oldDb(3, (db) => {
+    db.exec('CREATE TABLE k6_profiles (id INTEGER PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL, created_at TEXT, updated_at TEXT)');
+    db.exec("INSERT INTO k6_profiles(name, config) VALUES ('Smoke', '{\"type\":\"smoke\"}'); INSERT INTO settings VALUES ('psiDailyBudget', '7')");
+  });
+  const r = open(dir);
+  assert.equal(r.status, 0, r.stderr);
+  const check = new DatabaseSync(path.join(dir, 'perfwatch.db'));
+  assert.ok(check.prepare('PRAGMA table_info(k6_profiles)').all().some((c) => c.name === 'schedule'));
+  assert.deepEqual(check.prepare('SELECT name, schedule FROM k6_profiles').all().map((r) => [r.name, r.schedule]), [['Smoke', null]]);
+  assert.ok(fs.readdirSync(path.join(dir, 'backups')).some((f) => f.startsWith('pre-migration-v3-')));
 });

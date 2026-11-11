@@ -20,7 +20,7 @@ PRAGMA busy_timeout = 5000;`);
 
 // The CREATE statements below are the version 1 schema and never change. Later versions are
 // reached through MIGRATIONS, so new and old databases end up identical.
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -106,6 +106,11 @@ const MIGRATIONS = [
       // Covering for the Results page filters and its option list. Measured on a year of 15-minute batches (280,000 rows).
       db.exec('CREATE INDEX IF NOT EXISTS idx_meas_tool_time ON measurements(tool, created_at, url, device, network, region)');
     },
+  },
+  {
+    version: 4,
+    name: 'Load tests can run on their own schedule',
+    up() { db.exec('ALTER TABLE k6_profiles ADD COLUMN schedule TEXT'); }, // NULL = manual only
   },
 ];
 

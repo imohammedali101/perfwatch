@@ -38,12 +38,20 @@ export function queuePlan(planId, trigger = 'manual', slotId = null) {
   return r.changes ? Number(r.lastInsertRowid) : null;
 }
 
-export function queueLoad(profileId, trigger = 'manual') {
+/** Queues a load test on its own. With a slot id (scheduled runs) a slot that already exists is ignored and null is returned. */
+export function queueLoad(profileId, trigger = 'manual', slotId = null) {
   const p = get('SELECT * FROM k6_profiles WHERE id = ?', profileId);
   if (!p) throw new Error('Load test profile not found');
-  const r = run(`INSERT INTO batches(profile_id, name, kind, trigger, status, config, created_at) VALUES (?, ?, 'load', ?, 'queued', ?, ?)`,
-    p.id, p.name, trigger, JSON.stringify({ k6: { id: p.id, name: p.name, profile: parse(p.config) } }), now());
-  return Number(r.lastInsertRowid);
+  const r = run(`INSERT OR IGNORE INTO batches(profile_id, name, kind, trigger, slot_id, status, config, created_at) VALUES (?, ?, 'load', ?, ?, 'queued', ?, ?)`,
+    p.id, p.name, trigger, slotId, JSON.stringify({ k6: { id: p.id, name: p.name, profile: parse(p.config) } }), now());
+  return r.changes ? Number(r.lastInsertRowid) : null;
+}
+
+/** The queued or running batch of a plan, or of a load test run on its own (an audit batch that ends with that load test does not count). */
+export function activeBatchFor({ planId, profileId }) {
+  return planId
+    ? get("SELECT id, status FROM batches WHERE plan_id = ? AND status IN ('queued', 'running') LIMIT 1", planId)
+    : get("SELECT id, status FROM batches WHERE kind = 'load' AND profile_id = ? AND status IN ('queued', 'running') LIMIT 1", profileId);
 }
 
 export function cancelBatch(id) {

@@ -89,3 +89,11 @@ test('nextRun is memoised within a minute', () => {
   assert.equal(nextRun(1, s, t + 20000), a);
   assert.equal(nextRun(1, { ...s, times: ['10:30'] }, t + 20000) === a, false); // a changed schedule is not served from the memo
 });
+
+test('a load test slot key carries a prefix, so it can never collide with a plan slot, and nextRun accepts it', () => {
+  const s = sched({ times: ['09:00'] });
+  const t = Date.parse('2026-01-10T09:00:00Z');
+  assert.equal(slotFor('k6:1', s, t), 'k6:1@2026-01-10T09:00');
+  assert.notEqual(slotFor('k6:1', s, t), slotFor(1, s, t));
+  assert.equal(nextRun('k6:1', s, t), nextRun(1, s, t));
+});
