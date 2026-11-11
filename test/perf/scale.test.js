@@ -46,12 +46,13 @@ async function measure(name, fn) {
 }
 
 // [time ms, freeze ms, expected HTTP status]. Freeze is how long OTHER requests had to wait: nothing the dashboard
-// can ask for may stop the server for more than 300 ms, except a report, which is capped (see REPORT_MAX_RUNS).
+// can ask for may stop the server for more than 300 ms. Large reports are built in a worker thread, so they may not
+// stop it for more than 100 ms either, and the main heap must not grow with them (it was 359 MB after one 75-day report).
 const BUDGET = {
   'status': [100, 100, 200], 'plans': [100, 100, 200], 'batches list (100)': [150, 150, 200], 'one batch report': [300, 300, 200],
   'settings (storage size)': [1500, 300, 200], 'backup': [3000, 300, 200],
   'results 30 days': [1500, 300, 200], 'results 90 days': [3000, 300, 200], 'results 365 days': [8000, 300, 200], 'results everything': [8000, 300, 200],
-  'overall report (30 days)': [2500, 2500, 200], 'overall report (75 days)': [6000, 5000, 200], 'overall report (year)': [500, 500, 413],
+  'overall report (30 days)': [2500, 100, 200], 'overall report (75 days)': [6000, 100, 200], 'overall report (year)': [500, 100, 413],
 };
 
 test('a year of data keeps every endpoint inside its budget', { timeout: 900000 }, async () => {
@@ -79,6 +80,7 @@ test('a year of data keeps every endpoint inside its budget', { timeout: 900000 
 
   const problems = rows.filter((r) => BUDGET[r.name] && (r.ms > BUDGET[r.name][0] || r.stallMs > BUDGET[r.name][1] || r.status !== BUDGET[r.name][2]))
     .map((r) => `${r.name}: ${r.ms} ms, freeze ${r.stallMs} ms, HTTP ${r.status} (budget ${BUDGET[r.name].join(' / ')})`);
+  for (const r of rows) if (r.heapTotalMB > 120) problems.push(`${r.name}: the server's own heap is ${r.heapTotalMB} MB (budget 120 MB)`);
   if (startupStall > 300) problems.push(`start-up jobs froze the server ${Math.round(startupStall)} ms (budget 300 ms)`);
   const health = (await srv.api('GET', '/api/health', undefined, { auth: false })).json;
   if (health.errors24h) problems.push(`${health.errors24h} errors were logged during the run`);

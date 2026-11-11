@@ -51,22 +51,34 @@ function scopeBatches(scope, id, q) {
   return { sql: `SELECT id FROM batches WHERE ${where.join(' AND ')}`, args };
 }
 
+/** Refuses a report that would read more runs than the limit, before anything is built. */
+export function assertReportSize(scope, runs) {
+  if (runs > REPORT_MAX_RUNS) {
+    throw Object.assign(new Error(`This ${scope === 'overall' ? 'period' : scope} holds ${runs.toLocaleString('en-US')} runs, and a report can cover up to ${REPORT_MAX_RUNS.toLocaleString('en-US')}. Choose a shorter period or a phase.`), { status: 413, expected: true });
+  }
+}
+
+/** How many runs a report of this scope reads, so the server can decide where to build it. A comparison reads several columns: never small. */
+export function reportRuns(scope, id, q = {}) {
+  if (scope === 'compare') return Infinity;
+  const sub = scopeBatches(scope, id, q);
+  return get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${sub.sql})`, ...sub.args).n;
+}
+
 export function collect(scope, id, q = {}) {
   let batches = [], title, phase = null;
   if (scope === 'batch') {
     const b = get('SELECT * FROM batches WHERE id = ?', id);
-    if (!b) throw new Error('Batch not found');
+    if (!b) throw Object.assign(new Error('Batch not found'), { status: 404, expected: true });
     batches = [b];
     title = `${b.kind === 'load' ? 'Load test' : 'Performance'} report: batch #${b.id} (${b.name || 'unnamed'})`;
   } else if (scope === 'phase') {
     phase = get('SELECT * FROM phases WHERE id = ?', id);
-    if (!phase) throw new Error('Phase not found');
+    if (!phase) throw Object.assign(new Error('Phase not found'), { status: 404, expected: true });
   }
   const sub = scopeBatches(scope, id, q);
   const runs = get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${sub.sql})`, ...sub.args).n;
-  if (runs > REPORT_MAX_RUNS) {
-    throw Object.assign(new Error(`This ${scope === 'overall' ? 'period' : scope} holds ${runs.toLocaleString('en-US')} runs, and a report can cover up to ${REPORT_MAX_RUNS.toLocaleString('en-US')}. Choose a shorter period or a phase.`), { status: 413, expected: true });
-  }
+  assertReportSize(scope, runs);
   if (scope === 'phase') {
     batches = all('SELECT b.* FROM batches b JOIN phase_batches pb ON pb.batch_id = b.id WHERE pb.phase_id = ? ORDER BY b.id', id);
     title = `Phase report: ${phase.name}`;

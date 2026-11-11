@@ -2,6 +2,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isMainThread } from 'node:worker_threads';
+
+// A worker thread (large reports) only reads: it opens its own read-only connection and leaves the folders, the schema and
+// the migrations to the main thread, which has always run before it.
+const READ_ONLY = !isMainThread;
 
 export const DATA_DIR = path.resolve(process.env.PERFWATCH_DATA || 'data');
 export const DIRS = {
@@ -9,11 +14,11 @@ export const DIRS = {
   backups: path.join(DATA_DIR, 'backups'),
   tmp: path.join(DATA_DIR, 'tmp'),
 };
-for (const d of [DATA_DIR, ...Object.values(DIRS)]) fs.mkdirSync(d, { recursive: true });
+if (!READ_ONLY) for (const d of [DATA_DIR, ...Object.values(DIRS)]) fs.mkdirSync(d, { recursive: true });
 
 export const DB_PATH = path.join(DATA_DIR, 'perfwatch.db');
-export const db = new DatabaseSync(DB_PATH);
-db.exec(`PRAGMA journal_mode = WAL;
+export const db = new DatabaseSync(DB_PATH, READ_ONLY ? { readOnly: true } : {});
+db.exec(READ_ONLY ? 'PRAGMA busy_timeout = 5000;' : `PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;`);
@@ -22,7 +27,7 @@ PRAGMA busy_timeout = 5000;`);
 // reached through MIGRATIONS, so new and old databases end up identical.
 export const SCHEMA_VERSION = 4;
 
-db.exec(`
+if (!READ_ONLY) db.exec(`
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS plans (
@@ -60,7 +65,7 @@ CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, fetched_at TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY, batch_id INTEGER, ts TEXT NOT NULL, level TEXT NOT NULL, msg TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_logs_batch ON logs(batch_id);
 `);
-db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', '1');
+if (!READ_ONLY) db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', '1');
 
 // ---------- local config (executables; never editable from the browser) ----------
 // Anything that makes PerfWatch start a program lives in this file, so a browser session
@@ -140,7 +145,7 @@ function migrate() {
     }
   }
 }
-migrate();
+if (!READ_ONLY) migrate();
 
 // ---------- query helpers ----------
 // Prepared statements are reused. Some SQL text varies (IN lists sized by batch count, LIMIT n),

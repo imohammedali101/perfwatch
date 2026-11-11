@@ -12,7 +12,8 @@ import { normalizeProfile, buildPlan } from './tools/k6.js';
 import { queuePlan, queueLoad, activeBatchFor, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { startScheduler, scheduledJobs, nextRun } from './scheduler.js';
-import { buildReport, buildCsv, buildCompareReport, csvFromMeasurements } from './reports.js';
+import { reportRuns, assertReportSize } from './reports.js';
+import { reportTask } from './report-task.js';
 import { startMaintenance, backupNow, storageInfo, importBundle } from './maintenance.js';
 import { safeRmSync } from './util.js';
 
@@ -44,6 +45,11 @@ const SEC_HEADERS = {
 function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
   res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', ...SEC_HEADERS, ...extra });
   res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
+}
+/** A body that is already text (a downloaded JSON report): sent as it is, not encoded a second time. */
+function sendRaw(res, status, text, type, extra = {}) {
+  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', ...SEC_HEADERS, ...extra });
+  res.end(text);
 }
 function readBody(req, limit = 25 * 1048576) {
   return new Promise((resolve, reject) => {
@@ -139,25 +145,38 @@ function cleanSettings(body) {
 // The Results page can cover a year or more of runs (hundreds of thousands of rows). It is computed in a worker
 // thread with its own read-only connection, so the server stays responsive meanwhile, and with a memory limit,
 // so a request that is too big fails with a clear message instead of taking the server down.
-const RESULTS_WORKER = new URL('./results-worker.js', import.meta.url);
+const WORKERS = { results: new URL('./results-worker.js', import.meta.url), report: new URL('./report-worker.js', import.meta.url) };
 const RESULTS_MEM_MB = Number(process.env.PERFWATCH_RESULTS_MEM_MB) || 1024;
-let resultsQueue = Promise.resolve(); // one analysis at a time
-function results(q) {
-  const job = resultsQueue.then(() => new Promise((resolve, reject) => {
-    const worker = new Worker(RESULTS_WORKER, {
-      workerData: { dbPath: DB_PATH, query: q, settings: getSettings() },
+let analysisQueue = Promise.resolve(); // one analysis (Results or a large report) at a time
+const workerError = (m) => (m.status ? Object.assign(new HttpError(m.status, m.error), { expected: !!m.expected }) : new Error(m.error));
+function inWorker(kind, data) {
+  const job = analysisQueue.then(() => new Promise((resolve, reject) => {
+    const worker = new Worker(WORKERS[kind], {
+      workerData: data,
       resourceLimits: { maxOldGenerationSizeMb: RESULTS_MEM_MB, maxYoungGenerationSizeMb: 64 },
     });
     const timer = setTimeout(() => { worker.terminate(); reject(new HttpError(504, 'This period took too long to analyse. Choose a shorter period.')); }, 120000);
     let settled = false;
     const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v); };
-    worker.once('message', (m) => done(m.ok ? resolve : reject, m.ok ? m.result : new Error(m.error)));
+    worker.once('message', (m) => done(m.ok ? resolve : reject, m.ok ? m.result : workerError(m)));
     worker.once('error', (e) => done(reject, e?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? new HttpError(507, 'This period holds too many runs to analyse at once. Choose a shorter period.') : e));
-    worker.once('exit', (code) => done(reject, new Error(`Results worker stopped unexpectedly (code ${code})`)));
+    worker.once('exit', (code) => done(reject, new Error(`Analysis worker stopped unexpectedly (code ${code})`)));
   }));
-  resultsQueue = job.catch(() => {}); // a failed analysis must not block the next one
+  analysisQueue = job.catch(() => {}); // a failed analysis must not block the next one
   return job;
 }
+const results = (q) => inWorker('results', { dbPath: DB_PATH, query: q, settings: getSettings() });
+
+// A report is built on the main thread while it is small (building costs about 45 ms per 1,000 runs: 534 ms measured for
+// 12,000), and in a worker thread above that, so no report freezes the server (the main thread was blocked 0.6 s for a
+// 30-day overall report and 1.5 s for 75 days, and its heap grew to 345 MB). PERFWATCH_REPORT_INLINE_RUNS=0 sends all of them.
+const REPORT_INLINE_RUNS = process.env.PERFWATCH_REPORT_INLINE_RUNS === undefined ? 1000 : Number(process.env.PERFWATCH_REPORT_INLINE_RUNS);
+function reportJob(task) {
+  const runs = reportRuns(task.scope, task.id, task.query);
+  if (Number.isFinite(runs)) assertReportSize(task.scope, runs); // refused here, without starting a worker (a comparison is sized by its columns instead)
+  return runs < REPORT_INLINE_RUNS ? Promise.resolve().then(() => reportTask(task)) : inWorker('report', { task });
+}
+const reportOf = ({ markdown, verdict, reportId }) => ({ markdown, verdict, reportId });
 function status() {
   const st = runnerState();
   const settings = getSettings();
@@ -271,7 +290,7 @@ route('GET', '/api/batches', ({ query }) => {
   const limit = Math.min(500, Math.max(1, Math.trunc(Number(query.limit)) || 100));
   return batchSummaries(all(`SELECT ${BATCH_COLS} FROM batches ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ${limit}`, ...args));
 });
-route('GET', '/api/batches/:id', ({ params }) => {
+route('GET', '/api/batches/:id', async ({ params }) => {
   const id = int(params.id);
   const b = get('SELECT * FROM batches WHERE id = ?', id);
   if (!b) throw new HttpError(404, 'Batch not found');
@@ -281,7 +300,7 @@ route('GET', '/api/batches/:id', ({ params }) => {
     stepList: all('SELECT * FROM steps WHERE batch_id = ? ORDER BY seq', id),
     logs: all('SELECT ts, level, msg FROM logs WHERE batch_id = ? ORDER BY id DESC LIMIT 300', id).reverse(),
     attempts: b.status === 'running' ? all("SELECT step_id, run_index, warmup, ok FROM measurements WHERE batch_id = ? AND tool = 'lighthouse' ORDER BY id", id) : [],
-    report: finished ? buildReport('batch', id) : null,
+    report: finished ? reportOf(await reportJob({ scope: 'batch', id, query: {}, format: 'md' })) : null,
   };
 });
 route('POST', '/api/batches/:id/cancel', ({ params }) => { const r = cancelBatch(int(params.id)); if (!r.ok) throw bad(r.error); return r; });
@@ -324,24 +343,18 @@ route('POST', '/api/phases/:id/add', ({ params, body }) => {
 });
 route('DELETE', '/api/phases/:id', ({ params }) => { run('DELETE FROM phases WHERE id = ?', int(params.id)); return { ok: true }; });
 
-route('GET', '/api/reports/:scope/:id', ({ params, query, res }) => {
+route('GET', '/api/reports/:scope/:id', async ({ params, query, res }) => {
   const scope = params.scope;
   if (!['batch', 'phase', 'overall', 'compare'].includes(scope)) throw bad('Unknown report scope');
   const id = ['overall', 'compare'].includes(scope) ? null : int(params.id);
   const format = query.format || 'md';
   const base = `perfwatch-${scope}${id ? `-${id}` : ''}-${new Date().toISOString().slice(0, 10)}`;
   const dl = (ext) => (query.download ? { 'Content-Disposition': `attachment; filename="${base}.${ext}"` } : {});
-  let rep;
-  if (scope === 'compare') {
-    try { rep = buildCompareReport(query); } catch (e) { throw bad(e.message); }
-    if (format === 'csv') return send(res, 200, csvFromMeasurements(rep.measurements), 'text/csv; charset=utf-8', dl('csv'));
-  } else {
-    if (format === 'csv') return send(res, 200, buildCsv(scope, id, query), 'text/csv; charset=utf-8', dl('csv'));
-    rep = buildReport(scope, id, query);
-  }
-  if (format === 'json') return send(res, 200, JSON.stringify(rep.json, null, 2), 'application/json; charset=utf-8', dl('json'));
-  if (query.download) return send(res, 200, rep.markdown, 'text/markdown; charset=utf-8', dl('md'));
-  return { markdown: rep.markdown, verdict: rep.verdict, reportId: rep.reportId };
+  const r = await reportJob({ scope, id, query, format });
+  if (r.kind === 'csv') return send(res, 200, r.text, 'text/csv; charset=utf-8', dl('csv'));
+  if (r.kind === 'json') return sendRaw(res, 200, r.text, 'application/json; charset=utf-8', dl('json'));
+  if (query.download) return send(res, 200, r.markdown, 'text/markdown; charset=utf-8', dl('md'));
+  return reportOf(r);
 });
 route('POST', '/api/import', ({ body }) => { try { return importBundle(body); } catch (e) { throw bad(e.message); } });
 
