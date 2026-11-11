@@ -1,143 +1,152 @@
 # PerfWatch
 
-A lightweight, local performance testing system. It runs Lighthouse repeatedly across phones, desktops and network speeds, adds Google's PageSpeed Insights and real-user (CrUX) data, runs k6 load tests, and turns everything into structured reports. It runs as one Node.js process with a built-in database: no Docker, no Redis, no cloud account.
+A local, lightweight web-performance monitor. PerfWatch runs Lighthouse repeatedly across devices and network speeds, adds Google PageSpeed Insights and real-user (CrUX) data, probes the network path, runs k6 load tests, and turns the results into statistically sound reports.
+
+It is one Node.js process with a built-in SQLite database. There is no Docker, Redis or cloud account to set up, and everything works from the outside, so you need no server access to the site you test.
+
+**Contents:** [Features](#features) · [Quick start](#quick-start) · [Using PerfWatch](#using-perfwatch) · [Load tests](#load-tests-k6) · [Other regions](#testing-from-other-regions) · [Reliability](#reliability) · [Configuration](#configuration) · [Data folder](#data-folder) · [Troubleshooting](#troubleshooting) · [Limits](#limits) · [Development and testing](#development-and-testing) · [Documentation](#documentation)
 
 ---
 
-## 1. Requirements
+## Features
+
+| Area | What you get |
+|---|---|
+| **Lab testing** | Lighthouse in real Chrome, any mix of phones, tablets, desktops and network profiles, several runs per test, optional warm-up run, simulated or applied throttling. |
+| **Google data** | PageSpeed Insights (mobile and desktop) and CrUX real-user data, with a daily budget and caching. |
+| **Network path** | Per page: DNS, connection and TLS time, TLS version, certificate expiry and trust, HTTP/2, redirects, compression, CDN cache state and origin response time. |
+| **Page discovery** | Optionally follow links from your start pages to test more pages, with depth, page limit, scope and robots.txt rules. |
+| **Load tests** | k6 smoke, load, stress, spike, soak, constant-rate and breakpoint tests, with checks that the result is about your site and not your own machine or CDN. |
+| **Statistics** | Medians, spread, outlier flags, trend charts, and comparisons that call a change better or worse only when it beats normal run-to-run noise (Mann–Whitney test plus a minimum meaningful change). |
+| **Reports** | Batch, phase, date-range and side-by-side comparison reports as Markdown, JSON or CSV. |
+| **Scheduling** | Fixed intervals or set times of day in any timezone, with safe handling of daylight-saving changes and missed runs. |
+| **Regions** | VPN rotation on your computer, or a free remote agent on GitHub Actions. |
+| **Operations** | Crash recovery, orphan cleanup, daily backups, retention, schema migrations and health endpoints. |
+
+## Quick start
+
+**Requirements**
 
 | Need | Version | Notes |
 |---|---|---|
-| Node.js | 22.19 or newer | Check with `node --version`. Download from nodejs.org. |
-| Google Chrome or Chromium | Any recent version | Found automatically. Set `chromePath` in `data/local-config.json` if it is somewhere unusual (section 12). |
-| k6 | Optional | Only for load tests. See grafana.com/docs/k6 for install steps. |
+| Node.js | 22.19 or newer | Check with `node --version`. |
+| Google Chrome or Chromium | Any recent version | Found automatically. If it is somewhere unusual, set `chromePath` in `data/local-config.json` (see [Data folder](#data-folder)). |
+| k6 | Optional | Only for load tests. Install from [grafana.com/docs/k6](https://grafana.com/docs/k6/). |
 | Google API key | Optional, free | Only for PageSpeed Insights and CrUX. |
 
-## 2. Install and start
+**Install and start**
 
 ```bash
 cd perfwatch
-npm ci          # installs the two pinned dependencies (Lighthouse, chrome-launcher)
+npm ci
 npm start
 ```
 
-The terminal prints a link like `http://127.0.0.1:8787/?token=…`. Open it; the token signs you in and is remembered by your browser. The token is also saved in `data/access-token`.
+The terminal prints a link such as `http://127.0.0.1:8787/?token=…`. Open it. The token signs you in, your browser remembers it, and it is also saved in `data/access-token`.
 
-To stop PerfWatch, press `Ctrl+C`. Scheduled tests only run while PerfWatch is running, so keep the terminal open, or run it as a background service (section 11).
+Stop PerfWatch with `Ctrl+C`. Scheduled tests only run while it is running, so keep it open or [run it as a service](#running-it-permanently).
 
-**Windows:** use PowerShell or Command Prompt, the commands are the same.
-**Mac:** if Chrome is not found, set `"chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"` in `data/local-config.json`.
-**Linux server:** install Chromium (`sudo apt install chromium` or Google Chrome's `.deb`).
+- **Windows:** use PowerShell or Command Prompt. The commands are the same.
+- **macOS:** if Chrome is not found, set `"chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"` in `data/local-config.json`.
+- **Linux server:** install Chromium (`sudo apt install chromium`) or Google Chrome.
 
-## 3. First-time setup (5 minutes)
+**First-time setup (optional, 5 minutes)**
 
-1. **Settings → Google data (optional).** In Google Cloud Console, create a project, enable *PageSpeed Insights API* and *Chrome UX Report API*, create an API key, and paste it here. The key is never shown again after saving. You can instead set it with the `GOOGLE_API_KEY` environment variable.
-2. **Settings → Load testing (optional).** If k6 is installed normally there is nothing to do; otherwise set `k6Path` in `data/local-config.json`. Adjust the safety limits (most users, longest test, most requests per second).
-3. Save. Any site can be tested; there is no list of allowed sites.
+1. **Settings → Google data:** create an API key in Google Cloud Console with the *PageSpeed Insights API* and *Chrome UX Report API* enabled, and paste it in. It is never shown again. You can use the `GOOGLE_API_KEY` environment variable instead.
+2. **Settings → Load testing:** if k6 is installed normally there is nothing to do. Otherwise set `k6Path` in `data/local-config.json`. Review the safety limits (most users, longest test, most requests per second).
 
-## 4. Create a plan
+Any site can be tested. There is no allow-list.
+
+## Using PerfWatch
+
+### 1. Create a plan
 
 **Plans → New plan.**
 
-| Field | What to choose |
+| Field | Choice |
 |---|---|
-| Pages to test | One full URL per line, any site. |
-| Go deeper | Optionally discover linked pages automatically (section 4a). |
-| Devices | Any mix of phones, tablet and desktops. Each device has a screen size and a CPU slowdown. |
+| Pages to test | One full URL per line. |
+| Go deeper | Optionally discover linked pages ([below](#discover-linked-pages)). |
+| Devices | Any mix of phones, tablet and desktops. Each has a screen size and a CPU slowdown. |
 | Networks | Slow 3G to 5G, Wi-Fi, cable, or no throttling. |
 | Runs per test | **5 is recommended.** Odd numbers give a clean median. 1 to 10 allowed. |
-| Warm-up run | On by default. One extra first run warms server caches; it is stored but not counted. |
-| Throttling | *Simulated* is the most consistent and the default. *Applied* is slower and closer to a real slow connection. |
-| Regions | This computer, plus any VPN regions you set up (section 9). |
-| Google data | PageSpeed Insights (mobile and/or desktop) and real-user CrUX data. |
-| Network path check | On by default. Per page: DNS, connection and TLS time, TLS version, certificate expiry and trust, HTTP/2, redirects, compression, CDN cache state, and your origin's own response time (a cache-busting request reaches the server behind the CDN). 3 small requests and about 1 second per page. |
+| Warm-up run | On by default. One extra first run warms server caches. It is stored but not counted. |
+| Throttling | *Simulated* is the most consistent (default). *Applied* is slower and closer to a real slow connection. |
+| Regions | This computer, plus any [VPN regions](#option-a-vpn-rotation-on-this-computer). |
+| Google data | PageSpeed Insights (mobile and/or desktop) and CrUX. |
+| Network path check | On by default. 3 small requests and about 1 second per page. |
 | Load test | Optionally run a k6 load test at the end of every batch. |
-| Schedule | A fixed interval (every 15 minutes to daily) or set times of day, in any timezone, on chosen weekdays. |
+| Schedule | A fixed interval (15 minutes to daily) or set times of day, in any timezone, on chosen weekdays. |
 
-Every combination of page × device × network × region becomes one *test*, run the number of times you chose. The form shows the total and an estimated duration as you type, so you can keep a batch to a sensible size.
+Each combination of page × device × network × region is one *test*, run the number of times you chose. The form shows the total and an estimated duration as you type. Press **Run now** to start at once, or let the schedule run it.
 
-Press **Run now** to start immediately, or let the schedule run it.
-
-### 4a. Go deeper: discover linked pages
+#### Discover linked pages
 
 Tick **Also test pages linked from these pages** to test more than the start URLs.
 
 | Setting | Meaning |
 |---|---|
-| Link depth (1–10) | 1 = pages the start page links to. 2 = pages those link to, and so on. |
-| Maximum pages (1–200) | Discovery stops here, nearest pages first. Start with 10–30: every page is tested on every device and network, the chosen number of times. |
-| Stay inside | *The start page's folder* (start at `/blog/` and only `/blog/…` is followed) or *the whole site* (same domain). |
+| Link depth (1–10) | 1 = pages the start page links to, 2 = pages those link to, and so on. |
+| Maximum pages (1–200) | Discovery stops here, nearest pages first. Start with 10–30: every page is tested on every device and network. |
+| Stay inside | *The start page's folder* or *the whole site* (same domain). |
 | Ignore query strings | Treats `/page?sort=new` as `/page`, so filters and calendars cannot create endless pages. |
 | Respect robots.txt | Skips pages the site asks crawlers not to visit. |
 | Skip URLs containing | Text patterns to leave out, such as `/tag/` or `logout`. |
 
-Discovery runs at the start of every batch, so new pages are picked up automatically. Its step on Overview shows how many pages were found, the deepest level reached, whether the page limit was hit, and what was skipped (outside scope, robots.txt, files such as PDFs, failed links). Reports list every page tested. PSI and CrUX still use only the start pages, to protect your daily Google budget.
+Discovery runs at the start of every batch, so new pages are picked up automatically. Overview shows how many pages were found, the deepest level reached, whether the limit was hit, and what was skipped. PSI and CrUX use only the start pages, to protect your daily Google budget.
 
-## 5. Watch progress
+### 2. Watch progress
 
-**Overview** shows the running batch live:
+**Overview** shows the running batch live: every step with its status, one tile per run (grey dashed for the warm-up, blue when done, red when failed, striped while running), a live log, the elapsed time and **Stop batch**. For load tests it shows a progress bar, active users and completed journeys.
 
-- Each step in order, with its status.
-- One tile per run: grey dashed for the warm-up, filled blue when done, red when failed, striped while running.
-- A live log, the elapsed time, and **Stop batch**.
-- For load tests: a progress bar, active users and completed journeys.
+**Pause scheduling** stops new scheduled batches. It does not stop a batch that is already running.
 
-**Pause scheduling** stops new scheduled batches. It does not stop a batch that is already running; use **Stop batch** for that.
+### 3. Read results
 
-## 6. Read results
-
-**Results** lists every test with its median score, LCP, TBT and CLS, a rating, and a data-quality verdict. Select a test to see:
+**Results** lists every test with its median score, LCP, TBT and CLS, a rating and a data-quality verdict. Select a test to see:
 
 - A trend chart of the median per batch, with the min-to-max range shaded and the good/poor thresholds marked.
-- Every metric with median, min, max, standard deviation, CV (variation between runs), P95 (only from 20 runs upward) and n (the number of runs behind it).
+- Every metric with median, min, max, standard deviation, CV (variation between runs), P95 (only from 20 runs) and n (the number of runs behind it).
 - Real-user CrUX data, shown separately and never averaged with lab data.
 
-**Why the median:** a single slow run (a CPU spike, a slow server response) would distort an average. The median ignores it. Outliers are flagged and kept, never deleted.
+PerfWatch uses the **median** because one slow run (a CPU spike, a slow server response) would distort an average. Outliers are flagged and kept, never deleted.
 
-## 7. Phases and reports
+### 4. Phases, comparisons and reports
 
-A **phase** is a named group of batches, such as *Baseline* and *After image optimisation*.
+A **phase** is a named group of batches, such as *Baseline* and *After image optimisation*. Create one under **Reports and phases → New phase** and tick its batches. Membership can change at any time. Reports are recalculated from the raw runs instantly and nothing is re-tested.
 
-1. **Reports and phases → New phase.** Tick the batches that belong to it.
-2. Edit membership any time. Reports are recalculated from the raw runs instantly; nothing is re-tested.
-3. Open a phase report. Its comparison section puts all phases side by side.
+**Compare** puts 2 to 12 batches or phases side by side. A comparison shows:
 
-### Comparing across batches
-
-**Reports and phases → Compare** puts 2 to 12 batches or phases side by side. Tick them (or press *Pick the latest 5*) and choose **Compare selected**. Every batch page also has **Compare with recent batches**.
-
-A comparison shows:
-
-- **At a glance:** one row per batch or phase with the median score, LCP, TBT and CLS across the tests present in *every* column (so each column describes the same pages), and its verdict.
-- **Test by test:** for every test that appears in at least two columns, a row per metric with the median in each column. The best value is in bold, and the change runs from the first to the last column with data, shown in units and percent. A change is called better or worse only when both hold:
+- **At a glance:** one row per column with the median score, LCP, TBT and CLS across the tests present in *every* column, so each column describes the same pages.
+- **Test by test:** for every test in at least two columns, the median per column, the best value in bold, and the change from first to last in units and percent. A change is called better or worse only when both hold:
   - it is bigger than the metric's minimum meaningful change (score 3 points, LCP and FCP 100 ms, Speed Index 200 ms, TBT and server response 50 ms, CLS 0.02) or 5% of the earlier value, whichever is larger; and
-  - the runs on each side differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch, because runs within a batch share the same conditions.
+  - the runs on each side differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch, because runs inside a batch share the same conditions.
 
-  With fewer than 5 runs per side (or fewer than 4 batches per phase) a change is shown as *Better/Worse (low confidence)*. Run `npm run validate:accuracy` to check these thresholds on your own machine (section 15).
+  With fewer than 5 runs per side (or fewer than 4 batches per phase) a change is shown as *low confidence*. When runs vary a lot, the report states how big a change those runs *could* have shown, so *Within noise* is never mistaken for *no change*.
+- **Notes** for mixed Lighthouse or Chrome versions, different emulation, throttling or run counts, and tests missing from some columns.
 
-  When runs vary a lot, the report also says how big a change those runs *could* have shown (for example "These runs vary too much to show changes smaller than 0.25 s for Largest Contentful Paint"), so *Within noise* is never mistaken for *no change*. More runs per test narrow that figure: roughly, twice the runs shows changes about 30% smaller. In a 12-batch accuracy test a +300 ms server delay moved simulated LCP by only about 150 ms, which is smaller than LCP's normal batch-to-batch noise (about 270 ms): it was called Worse in 9 of 12 comparisons with 5 runs and 6 of 12 with 7, so more runs did not help. LCP is a weak detector of small changes; Time to first byte, First Contentful Paint and Total Blocking Time caught their regressions 12 of 12 times. Judge small server-side changes with those, and keep the default of 5 runs.
-- **Notes** when columns used different Lighthouse or Chrome major versions, different emulation or throttling values, different run counts or throttling methods, and when a test is missing from some columns.
+A batch report automatically compares the batch with up to 5 earlier batches of the same plan.
 
-A batch report automatically compares the batch with up to 5 previous batches of the same plan. Phase and overall reports compare all phases (up to 12).
+> **Which metrics detect small changes?** In a 12-batch accuracy test, a +300 ms server delay moved simulated LCP by only about 150 ms, less than LCP's normal batch-to-batch noise (about 270 ms). More runs did not help. Time to First Byte, First Contentful Paint and Total Blocking Time caught their regressions 12 times out of 12. Judge small server-side changes with those, and keep the default of 5 runs.
 
-Every report (single batch, phase, or overall date range) has the same structure:
+Every report has the same structure:
 
 | Part | Contents |
 |---|---|
 | Header | Period, timezone, batches, generated time, report ID |
 | 1. Summary | Verdict (Good / Needs attention / Unreliable) and key findings in plain language |
 | 2. Data quality | Batches completed versus planned, run counts, failures, versions, machine speed, warnings |
-| 3. Results | Lab (Lighthouse), lab (PSI), field (CrUX), load (k6) and network path in separate tables, plus top improvement opportunities and where the browser's main-thread time went (by activity, costliest scripts, longest tasks) for the 25 slowest tests |
-| 4. Comparison | This batch next to up to 5 earlier batches of the plan, or all phases side by side, per metric; a change only counts as better or worse when it is bigger than normal run-to-run variation |
+| 3. Results | Lab (Lighthouse), lab (PSI), field (CrUX), load (k6) and network path, plus top opportunities and where main-thread time went for the 25 slowest tests |
+| 4. Comparison | This batch next to earlier batches, or all phases side by side |
 | 5. Failures and skips | Every failed or skipped step and run, with the reason |
-| 6. Configuration | Exactly what was tested and on which machine and versions |
+| 6. Configuration | Exactly what was tested, on which machine and versions |
 | 7. Appendix | Every individual run, with a link to its raw file |
 
-Download as **Markdown** (the report), **JSON** (everything, for tools) or **CSV** (one row per run, for spreadsheets).
+Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row per run). A report covers up to 60,000 runs (about 78 days of 15-minute batches with 3 pages). For longer periods, choose a shorter range or a phase.
 
-## 8. Load tests (k6)
+## Load tests (k6)
 
-**Load tests → New load test.** Build a *journey*: a list of requests each simulated user makes, with pauses between them, an expected status code, and optionally text the page must contain.
+**Load tests → New load test.** Build a *journey*: the requests each simulated user makes, with pauses, an expected status code and optionally text the page must contain.
 
 | Type | Use it to |
 |---|---|
@@ -145,27 +154,27 @@ Download as **Markdown** (the report), **JSON** (everything, for tools) or **CSV
 | Load | Measure normal peak traffic: ramp up, hold, ramp down. |
 | Stress | Step through 50%, 100%, 150% and 200% of your user count to see where it degrades. |
 | Spike | Jump suddenly from a small baseline to full load. |
-| Soak | Hold steady load for a long time. Without server access you only see response times creeping up, so a few users (around 5) for a few hours is enough; 100 users for hours mostly stresses your own computer and your host's patience. |
-| Constant rate | Start a fixed number of journeys per second, whatever the response time. Pauses between steps are not used here: the rate sets the pace. |
-| Breakpoint | Raise the rate until a limit fails, then stop, to find maximum capacity. Capacity is reported as the highest rate the site actually completed over 5 seconds; k6 stops a little later than that, because it judges limits over the whole run (in our test against a server with a known limit, the completed rate matched it within 0.3%, while the stop point was 25% higher). |
+| Soak | Hold steady load for a long time. From the outside you only see response times creeping up, so about 5 users for a few hours is enough. |
+| Constant rate | Start a fixed number of journeys per second whatever the response time. |
+| Breakpoint | Raise the rate until a limit fails, then stop, to find maximum capacity. Capacity is the highest rate the site completed over 5 seconds. |
 
-Set pass limits (95th and 99th percentile response time, failed requests, checks). The report shows requests per second, the latency distribution, where the time goes (connecting, TLS, server wait, receiving), per-step numbers and each limit's result.
+Set pass limits (95th and 99th percentile response time, failed requests, checks). The report shows requests per second, the latency distribution, where time goes (connecting, TLS, server wait, receiving), per-step numbers and each limit's result.
 
-**Is the result really about your site?** Seen from outside, three things can quietly make a load test measure something else. The report checks each one and warns you:
+**Is the result really about your site?** The report checks three things that quietly make a load test measure something else, and warns you:
 
-- **Your own computer was the bottleneck:** its CPU is sampled during the test; above 80% on average, response times may be your machine's. k6's count of journeys it could not start is shown too.
-- **You tested the CDN, not your server:** responses are counted as cache hits or misses from the CDN's headers. If most were hits, the test mostly measured the CDN.
-- **The host started refusing you:** 403 and 429 answers are counted separately. A "breaking point" caused by rate limiting is your host's protection, not your site's capacity.
+- **Your own computer was the bottleneck.** Its CPU is sampled during the test; above 80% on average the response times may be your machine's. k6's count of journeys it could not start is shown too.
+- **You tested the CDN, not your server.** Responses are counted as cache hits or misses from the CDN's headers.
+- **The host started refusing you.** 403 and 429 answers are counted separately, because a "breaking point" caused by rate limiting is your host's protection, not your capacity.
 
-**Safety:** each load test needs you to tick *I own these sites or have permission to load test them*. Load tests are refused if they would exceed your limits, run last and alone in a batch, and can be stopped at any time. Stopping asks k6 to finish through its own API, so the results up to that moment are kept. If PerfWatch itself is killed during a load test, k6 is stopped on the next start. Only test sites you own or have written permission to test.
+**Safety.** Each load test needs you to tick *I own these sites or have permission to load test them*. Tests are refused if they exceed your limits, run last and alone in a batch, and can be stopped at any time through k6's own API, so results up to that moment are kept. A load test whose target does not answer at all is not started. If PerfWatch is killed during a test, k6 is stopped on the next start. Only test sites you own or have written permission to test. Many hosts and CDNs treat heavy traffic from one address as an attack, and shared hosting often forbids load tests, so check your provider's policy and start with a smoke test.
 
-**Public site, no server access:** many hosts and CDNs treat heavy traffic from one address as an attack and may block your IP, and shared hosting or site builders often forbid load tests in their terms. Check your provider's policy, start with a Smoke test, and keep the default limits (200 users, 30 minutes). Everything you see is from the outside: response times and errors, never the server's CPU, memory or database.
+## Testing from other regions
 
-## 9. Testing from other regions (free, optional)
+Both options are free and optional.
 
 ### Option A: VPN rotation on this computer
 
-Regions run commands on this computer, so they are set in `data/local-config.json`, never from the browser (Settings shows them read-only). For each region give an id (for example `vpn-nl`), the expected country code (`NL`), and the commands that connect and disconnect your VPN. Use your VPN's own command-line tool; check its documentation for the exact commands, which differ by provider and version.
+Regions run commands on your computer, so they are set in `data/local-config.json`, never from the browser. For each region give an id (for example `vpn-nl`), the expected country code and the commands that connect and disconnect your VPN, using your VPN's own command-line tool:
 
 ```json
 {
@@ -175,66 +184,82 @@ Regions run commands on this computer, so they are set in `data/local-config.jso
 }
 ```
 
-Changes are picked up by the next batch without a restart.
+Changes are picked up by the next batch without a restart. For each region PerfWatch connects, confirms the exit country and that your IP changed, checks the pages are not behind a challenge page, runs the tests, disconnects, and confirms you are back on your own connection. If it cannot get back, the batch stops so later "local" results are never polluted. VPN results include the VPN's extra delay, are labelled with the region id, and should be compared only with each other.
 
-For each region PerfWatch connects, confirms the exit country and that your IP changed, checks the pages are not blocked by a challenge page, runs the tests, disconnects, and confirms you are back on your own connection before continuing. If it cannot get back, the batch stops so later "local" results are never polluted.
-
-VPN results include the VPN's extra delay. They are labelled with the region id, kept separate, and should be compared only with each other.
-
-### Option B: a free remote agent (GitHub Actions)
+### Option B: a remote agent on GitHub Actions
 
 1. Put this folder in a GitHub repository.
 2. Edit `agent-plan.json` (pages, devices, networks, runs).
-3. The included workflow `.github/workflows/remote-agent.yml` runs every 6 hours, or when you press *Run workflow* on GitHub.
-4. Download the `perfwatch-bundle` artifact from the workflow run, and import it in **Reports and phases → Import results**. Importing the same bundle twice is ignored.
+3. Run the workflow `.github/workflows/remote-agent.yml` with *Run workflow* on GitHub. To run it every 6 hours, uncomment the `schedule` lines in the file.
+4. Download the `perfwatch-bundle` artifact and import it in **Reports and phases → Import results**. Importing the same bundle twice is ignored.
 
-The same agent runs on any free cloud machine:
+The same agent runs on any machine:
 
 ```bash
 npm run agent -- run --plan agent-plan.json --region oracle-fra --out bundle.json
 npm run agent -- import bundle.json     # on your main computer
 ```
 
-## 10. Reliability built in
+## Reliability
 
 - **One batch at a time.** Lighthouse, PSI and k6 never overlap, so they cannot distort each other.
 - **Pre-flight checks** before each batch: disk space, Chrome and k6 present, pages reachable, Google budget left.
-- **Isolated runs.** Each Lighthouse run gets its own process and fresh Chrome profile, with a time limit. Chrome is always closed afterwards, even if PerfWatch itself crashes.
-- **One automatic retry** per failed run. Every failure is recorded and shown, never hidden.
-- **Crash recovery.** After a restart, an unfinished batch is marked *interrupted* and its results so far are kept. Chrome processes left over from a crash are closed on Windows, Mac and Linux (only processes using a PerfWatch profile folder).
-- **Errors are visible.** The sidebar shows how many errors were logged in the last 24 hours; `/api/health` reports the same count.
-- **Stuck batches are flagged.** If a batch makes no progress for longer than its current step could legitimately take (for example the Lighthouse time limit plus a minute), Overview says so.
-- **One server per data folder,** enforced by an operating-system lock that is released automatically even after a crash, so there is never a stale lock to delete.
-- **No double runs.** Each scheduled time slot has a unique id, including during daylight-saving changes. A slot is skipped and recorded if the previous batch is still running. A time that does not exist on the day clocks go forward is skipped.
-- **Raw data is never edited.** All statistics and reports are calculated from it.
-- **Environment recorded** with every batch and run: Lighthouse and Chrome versions, machine speed (benchmarkIndex), operating system, settings used.
-- **Daily database backup**, keeping the last 7. It copies the database a few hundred pages at a time, so the server keeps answering while it runs (a 126 MB database: longest pause 70 ms), and it is written under a temporary name and moved into place when complete, so an interrupted backup never replaces a good one. Raw run files are deleted after 90 days; metrics are kept forever.
-- **Long histories stay usable.** Tested with a year of 15-minute batches (35,040 batches, 280,000 runs, 340 MB): the dashboard pages answer in under 100 ms, the Results page for a year takes about 4 seconds without slowing anything else (it is computed in a separate thread with a memory limit), and a request too large to analyse gets an explanation instead of an error. A report covers up to 60,000 runs (about 78 days of 15-minute batches with 3 pages); choose a shorter period or a phase beyond that.
-- **Safe upgrades.** A newer PerfWatch upgrades the database in place after taking a backup (`backups/pre-migration-…`), and an older PerfWatch refuses to open a newer database.
-- **Safe imports.** An imported bundle is always stored as a finished batch; it can never queue or start work.
+- **Isolated runs.** Every audit gets its own process and fresh Chrome profile with a time limit. Chrome is always closed afterwards, even if PerfWatch crashes.
+- **One automatic retry** per failed run. Every failure is recorded and shown.
+- **Dead hosts are detected.** If a site stops answering mid-batch, its remaining pages are skipped instead of burning minutes on timeouts.
+- **Crash recovery.** After a restart an unfinished batch is marked *interrupted* with its results kept, and leftover Chrome and k6 processes are stopped (only processes that carry a PerfWatch marker).
+- **Stuck batches are flagged** on Overview when a step makes no progress for longer than it legitimately could.
+- **One server per data folder,** enforced by an operating-system lock that is released even after a crash, so there is no stale lock file to delete.
+- **No double runs.** Each scheduled slot has a unique id, including across daylight-saving changes. A slot is skipped and recorded if the previous batch is still running.
+- **Raw data is never edited.** Statistics and reports are always calculated from it. Each batch and run records Lighthouse and Chrome versions, machine speed (benchmarkIndex), operating system and settings.
+- **Daily database backup,** keeping the last 7. It copies a few hundred pages at a time so the server keeps answering (a 126 MB database: longest pause 70 ms), and it is written under a temporary name and moved into place only when complete.
+- **Retention.** Raw run files are deleted after 90 days. Metrics and batch records are kept forever.
+- **Long histories stay usable.** Tested with a year of 15-minute batches (35,040 batches, 280,000 runs, 340 MB): dashboard pages answer in under 100 ms and the Results page for a year takes about 4 seconds without slowing anything else. A request too big to analyse gets an explanation instead of an error.
+- **Safe upgrades.** A newer PerfWatch upgrades the database in place after taking a backup (`backups/pre-migration-…`), and an older one refuses to open a newer database.
+- **Safe imports.** An imported bundle is always stored as a finished batch and can never queue or start work.
+- **Visible errors.** The sidebar shows the errors logged in the last 24 hours. `GET /api/health` reports the same count without signing in.
 
-## 11. Running it permanently (optional)
+## Configuration
 
-- **Linux:** create a systemd service that runs `npm start` in this folder.
-- **Windows:** use Task Scheduler with "At log on" running `npm start`.
-- **Mac:** a launchd agent, or simply leave a terminal open.
+### Running it permanently
 
-To reach it from another computer on your network: `HOST=0.0.0.0 PERFWATCH_ALLOWED_HOSTNAMES=my-pc.local npm start`. Only do this on a network you trust.
+- **Linux:** a systemd service that runs `npm start` in this folder.
+- **Windows:** Task Scheduler, "At log on", running `npm start`.
+- **macOS:** a launchd agent, or leave a terminal open.
 
-Other environment variables: `PORT` (default 8787), `PERFWATCH_DATA` (data folder, default `./data`), `GOOGLE_API_KEY`, `PERFWATCH_CHROME_PATH` and `PERFWATCH_K6_PATH` (override `local-config.json`).
+To reach it from another computer on a network you trust:
 
-## 12. Data folder
+```bash
+HOST=0.0.0.0 PERFWATCH_ALLOWED_HOSTNAMES=my-pc.local npm start
+```
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8787` | HTTP port. |
+| `HOST` | `127.0.0.1` | Interface to listen on. |
+| `PERFWATCH_ALLOWED_HOSTNAMES` | none | Extra host names accepted in the `Host` header. |
+| `PERFWATCH_DATA` | `./data` | Data folder. |
+| `GOOGLE_API_KEY` | none | PSI and CrUX key (overrides the one in Settings). |
+| `PERFWATCH_CHROME_PATH`, `PERFWATCH_K6_PATH` | none | Override `local-config.json`. |
+| `PERFWATCH_RESULTS_MEM_MB` | `1024` | Memory limit for the Results analysis. |
+| `PERFWATCH_REPORT_MAX_RUNS` | `60000` | Largest report, in runs. |
+
+## Data folder
 
 ```
 data/
-  perfwatch.db        all configuration, batches, runs and statistics
+  perfwatch.db        configuration, batches, runs and statistics (SQLite, WAL mode)
   local-config.json   programs PerfWatch may start: chromePath, k6Path, regions (optional, edit by hand)
-  artifacts/          compressed raw result of every run
+  artifacts/          compressed raw result of every run, one folder per batch
   backups/            daily database copies
+  tmp/                working files of the run in progress (cleaned automatically)
   access-token        your sign-in token
+  instance.lock       single-instance lock (held by the running process)
 ```
 
-`local-config.json` holds everything that makes PerfWatch run a program, so nobody can change it from the browser, even with the token. Example:
+`local-config.json` holds everything that makes PerfWatch start a program, so nobody can change it from the browser, even with the token:
 
 ```json
 { "chromePath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "k6Path": "k6", "regions": [] }
@@ -242,41 +267,52 @@ data/
 
 To move PerfWatch to another computer, stop it and copy the whole `data` folder. To start over, stop it and delete the folder.
 
-## 13. Troubleshooting
+## Troubleshooting
 
 | Problem | Fix |
 |---|---|
 | "Chrome was not found" | Install Chrome, or set `chromePath` in `data/local-config.json`. |
-| "k6 was not found" | Install k6, or set `k6Path` (full path to the k6 program) in `data/local-config.json`. |
-| "… can only be changed in local-config.json" | Chrome/k6 paths and VPN regions are edited in that file, not in Settings (section 12). |
-| Load test "Not ready" | Open it and tick the permission box (needed once per load test). |
-| Discovery finds fewer pages than expected | Raise the link depth or maximum pages, choose *the whole site*, or check that the links are plain HTML links (pages built only by JavaScript are not followed). |
-| Results marked *Unstable* | Close other heavy programs, keep the computer plugged in, use *Simulated* throttling, and raise runs to 7 or 9. |
-| "Test machine speed varied" | The computer was busy during the batch. Same fixes as above. |
+| "k6 was not found" | Install k6, or set `k6Path` (full path to the program) in `data/local-config.json`. |
+| "… can only be changed in local-config.json" | Chrome and k6 paths and VPN regions are edited in that file, not in Settings. |
+| Load test "Not ready" | Open it and tick the permission box (once per load test). |
+| Load test skipped: "Nothing answers at …" | The target did not respond. Check the URL and your connection. |
+| Report refused as too large | Choose a shorter period or a phase (limit: 60,000 runs). |
+| Results page says the period is too large | Choose a shorter period. |
+| Discovery finds fewer pages than expected | Raise link depth or maximum pages, choose *the whole site*, and note that pages built only by JavaScript are not followed. |
+| Results marked *Unstable* | Close other heavy programs, keep the computer plugged in, use *Simulated* throttling, raise runs to 7 or 9. |
+| "Test machine speed varied" | The computer was busy during the batch. Same fixes. |
 | PSI skipped | The daily budget is used up, or no API key is set. |
-| CrUX shows no data | The page has too little Chrome traffic. Google then has no real-user data to report. |
+| CrUX shows no data | The page has too little Chrome traffic for Google to report. |
 | "PerfWatch is already running" | Another copy uses the same data folder. Stop it first. |
 | Forgot the token | Open `data/access-token`. |
 | Port already in use | `PORT=8790 npm start` |
 
-## 14. Honest limits
+## Limits
 
 - **Device emulation is Chrome-based.** iPhone and iPad presets copy the screen and identity, not Safari's engine.
-- **CPU slowdown is relative to this computer.** Compare results from the same machine, and watch the machine-speed figure in Data quality.
+- **CPU slowdown is relative to this computer.** Compare results from the same machine and watch the machine-speed figure in Data quality.
 - **Lab and field data measure different things.** Lighthouse is one controlled visit; CrUX is weeks of real visitors. They are kept separate on purpose.
-- **PSI runs on Google's servers in a location Google picks.** Expect it to differ from local Lighthouse; use it as a cross-check.
+- **PSI runs on Google's servers** in a location Google picks. Use it as a cross-check, not a replacement for local runs.
+- **Everything is measured from outside.** You see response times and errors, never your server's CPU, memory or database.
+- **LCP is a weak detector of small changes** on simulated throttling (see the note under [Compare](#4-phases-comparisons-and-reports)).
 
-## 15. Tests (for contributors)
+## Development and testing
 
-No test framework is installed; the tests use Node's built-in runner.
+The tests use Node's built-in runner, so no test framework is installed.
 
 | Command | What it proves | Time |
 |---|---|---|
-| `npm test` | Unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, the runner's state machine (retry, timeout, Stop, crash recovery, pre-flight), PSI/CrUX parsing and retries, API security, imports, migrations, fault injection. Lighthouse is replaced by a scripted stand-in that uses real processes, so no Chrome is needed. | ~40 s |
-| `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if k6 is installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
-| `npm run test:perf` | Report build time on 12,000 runs (fails above 1 s), and the cost of the endpoints the dashboard polls (status must stay under 50 ms). | ~1 min |
-| `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%) and detection of known +300 ms regressions (target 100%). Suggests minimum-change values. | 30–60 min |
+| `npm test` | 146 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host handling), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
+| `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
+| `npm run test:perf` | Report build time on 12,000 runs, cost of the endpoints the dashboard polls, and a year-scale benchmark (35,040 batches) with time and memory budgets for Results, reports, backup and start-up. | ~1 min |
+| `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%) and detection of known +300 ms regressions. Suggests minimum-change values. | 30–90 min |
+| `npm run soak` | Back-to-back batches for 6 hours with the scripted stand-in. Samples `GET /api/diagnostics` every minute and prints PASS only if memory, handles, temp folder and database growth stay flat and no errors are logged. Options: `--real` (real Chrome), `--poll`, `--browser` (dashboard open), `--hours`, `--url`. | 6 h |
+| `npm run k6:capacity` | Real k6 against a server of known capacity: checks capacity figures and counters. | ~30 min |
+| `npm run faults:real` | Real-stack fault injection: kill -9 mid-audit and mid-k6, Stop, site outage, second server. | ~20 min |
+| `npm run campaign` | All of the above in sequence, unattended (about 4 hours), with a ranked findings report in `campaign-results/`. `--smoke` runs a 25-minute version; `--verify` runs only endurance and soak. | 4 h |
 
 CI (`.github/workflows/ci.yml`) runs `npm test` on Windows, macOS and Linux with Node 22 and 24, and `npm run test:e2e` on Windows and Linux.
 
-**Soak test** (before relying on schedules): `npm run soak` runs batches back to back for 6 hours with the scripted Lighthouse stand-in (about a week of 15-minute schedules), samples `GET /api/diagnostics` every minute into a CSV, and prints PASS only if memory, open handles, the temp folder and database growth per batch stay flat and no errors are logged. `npm run soak -- --real --hours 48` does the same with real Chrome on a real 15-minute schedule (add `--url https://your.site/` to test your own page).
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the system is built: components, data model, request and batch flows, statistics, reliability mechanisms and design decisions.
