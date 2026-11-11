@@ -50,7 +50,9 @@ src/
   presets.js         devices, networks, metric definitions, thresholds
   stats.js           medians, Mann–Whitney, accumulators, trends, verdicts
   results.js         Results page computation (pure, runs in a worker)
-  results-worker.js  worker thread entry point (read-only connection)
+  results-worker.js  worker thread entry point for the Results page (read-only connection)
+  report-task.js     one report request as data in, text out: the same code on the main thread and in the worker
+  report-worker.js   worker thread entry point for large reports
   reports.js         batch, phase, overall and comparison reports; CSV; export bundle
   maintenance.js     backup, retention, storage info, bundle import
   cli.js             remote agent: run a plan, import bundles
@@ -106,7 +108,7 @@ Errors are `HttpError` (status and message shown to the user) or unexpected (log
 | Analysis | `GET /api/results` (filters: days, tool, site, plan, url, device, network, region), `GET /api/phases`, `POST/PUT/DELETE /api/phases…`, `GET /api/reports/:scope/:id` (scopes: batch, phase, overall, compare; formats: md, json, csv; overall also takes `plan` and `site`) |
 | Data exchange | `POST /api/import` |
 
-`/api/diagnostics` (authenticated) exposes process memory (optionally after a forced GC with `?gc=1` when started with `--expose-gc`), event-loop delay percentiles since the last call, open handle count, tmp folder size, database size and error counts. The soak test samples it every minute.
+`/api/diagnostics` (authenticated) exposes process memory (optionally after a forced GC with `?gc=1` when started with `--expose-gc`), event-loop delay percentiles since the last call, open handle count, tmp folder size, database size, error counts and the number of SQL statements run so far (`sqlCalls`, so the cost of a request can be measured as a difference). The soak test samples it every minute.
 
 ### 4.3 Dashboard (`public/`)
 
@@ -148,7 +150,9 @@ The runner polls for the oldest `queued` batch every 2 s and executes it. A modu
 
 **Cancellation.** `cancelBatch` marks queued batches cancelled, or sets `ctx.cancelled` and calls `ctx.control.kill()` for the running one. That call ends the current audit process tree, or asks k6 to stop through its API.
 
-**Recovery.** On start-up, any batch left `running` becomes `interrupted` (open steps are closed, pending steps skipped) and orphan Chrome and k6 processes are killed. If a batch crashes with an exception, it is closed as `failed` in the same way.
+**Recovery.** On start-up, any batch left `running` becomes `interrupted` (open steps are closed, pending steps skipped) and orphan Chrome and k6 processes are killed. If a batch crashes with an exception, it is closed as `failed` in the same way; if that close itself cannot be written (a full disk), `healStuckBatches` closes it as `interrupted` on a later tick, because a batch left `running` would show as live for ever and make the scheduler skip its plan at every slot.
+
+**Free disk space** is checked in pre-flight and again before every PSI step, Lighthouse step and the load test, against the limit as it is set at that moment. When it falls below `minFreeDiskMB` mid-batch, the remaining steps are skipped with that reason and the batch is closed normally (`partial` if something finished) while the database can still be written.
 
 ### 4.6 Tools (`src/tools/`)
 
@@ -166,13 +170,14 @@ The runner polls for the oldest `queued` batch every 2 s and executes it. A modu
 
 **Process tracking (`procs.js`).** Chrome and k6 PIDs are written to `tmp/chrome-pids.json`. On the next start, a tracked PID is killed only if it is alive **and** its command line contains a PerfWatch marker (`perfwatch-chrome-` or `k6-script.js`), so a recycled PID is never touched. Leftover work folders in `tmp/` are removed. Command lines are read with PowerShell on Windows and `ps` elsewhere.
 
-### 4.7 Results worker (`results.js`, `results-worker.js`)
+### 4.7 Analysis workers (`results.js`, `results-worker.js`, `report-task.js`, `report-worker.js`)
 
-The Results page can span a year of history (hundreds of thousands of rows). To keep the server responsive and bounded:
+The Results page can span a year of history (hundreds of thousands of rows) and a report can read tens of thousands of runs. To keep the server responsive and bounded, both are analysed off the main thread:
 
-- `server.js` starts a **worker thread** per request with `resourceLimits` (old generation 1024 MB by default), a 120 s timeout, and **one analysis at a time** (a promise queue).
+- `server.js` (`inWorker`) starts a **worker thread** per request with `resourceLimits` (old generation 1024 MB by default), a 120 s timeout, and **one analysis at a time** (a promise queue).
 - The worker opens its own **read-only** SQLite connection and calls `computeResults`, which streams rows with `iterate()`, reads only the needed environment values with `json_extract` inside SQLite, and feeds `GroupAccumulator` and `TrendBuilder`, which keep only the numbers the statistics need.
 - Out-of-memory ends the worker and returns HTTP 507; a timeout returns 504. Both messages tell the user to choose a shorter period.
+- **Reports** use the same machinery. `reportRuns` counts the runs a report would read; a report over `REPORT_MAX_RUNS` is refused (413) before anything starts; one under `PERFWATCH_REPORT_INLINE_RUNS` (1,000 by default, about 45 ms to build) is built on the main thread, a larger one in a worker, and a comparison always in a worker. Both paths call `reportTask`, so they return the same bytes, and only text and a verdict travel back from the worker, never the run list. In a worker `db.js` opens a read-only connection and skips the folders, schema and migrations. Measured at a year of history, a 75-day overall report used to stop the server for 1.5 s and grow its heap to 345 MB; it now stops it for about 20 ms and the heap stays near 18 MB.
 - Warm-up rows are excluded in SQL, and the covering index `idx_meas_tool_time` turns a period into a range scan. A `site` filter matches every page under one origin (`instr(url, origin + '/') = 1`), a `plan` filter joins on `batches.plan_id`, and the real-user rows follow the page and site filters. The option lists include sites (origins of the pages seen) and plans.
 
 ### 4.8 Reports (`reports.js`)
@@ -272,7 +277,8 @@ POST /api/batches/:id/cancel ─► ctx.cancelled = true ─► control.kill()
 | Dead or blocking site | Pre-flight reachability and challenge-page detection; circuit breaker per origin; k6 pre-flight refuses a target that answers nothing. |
 | Broken Chrome | Four consecutive reachable failures across two pages skip the batch's remaining Lighthouse steps with the last error. |
 | Duplicate runs | Wall-clock slot ids with a unique constraint (prefixed for load tests); a skip recorded if busy; Run now answers with the batch already waiting. |
-| Server freezes | Results in a worker; backup is incremental; retention and size scans yield; reports are bounded by a run-count limit; Windows `taskkill` is not awaited. |
+| Server freezes | Results and large reports in a worker; backup is incremental; retention and size scans yield; reports are bounded by a run-count limit; Windows `taskkill` is not awaited. |
+| Full disk | Free space is re-checked before each writing step; the batch stops cleanly with the reason, and a batch whose close could not be written is closed on a later tick. |
 | Memory growth | Streaming accumulators, capped statement cache, capped logs and warnings, capped worker heap. Verified by long soak tests (see section 9). |
 | Backup integrity | Written as `.part`, renamed when complete; migration backups before schema changes. |
 | Command execution | Executable settings only from `local-config.json` or environment variables, never from the API. |
@@ -297,12 +303,12 @@ Measured on a year of 15-minute batches (35,040 batches, 280,000 runs, about 340
 
 | Operation | Result |
 |---|---|
-| Dashboard endpoints | Under 100 ms |
+| Dashboard endpoints | Under 100 ms. The status poll of a running 200-step batch: 16 SQL statements and 35 KB (28 and 63 KB before the poll sent only the current step's attempts and the lists were fetched in groups) |
 | Results for a year | About 4 s, in a worker, without freezing the server |
-| Longest server stall (other than capped reports) | About 21 ms |
+| Longest server stall, reports included | About 40 ms (a 30-day overall report: 39 ms; 75 days: 18 ms) |
 | Backup of a 126 MB database | Longest pause 70 ms |
 | Start-up jobs | About 160 ms |
-| Report | Up to 60,000 runs; larger requests get HTTP 413 with advice |
+| Report | Up to 60,000 runs, built in a worker above 1,000 runs; larger requests get HTTP 413 with advice, refused in about 80 ms |
 
 Long real runs showed no growth in retained memory beyond a small warm-up, no leftover Chrome processes and flat batch duration.
 

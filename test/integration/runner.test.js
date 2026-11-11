@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { all, get, run, now, saveSettings, writeLocalConfig, DIRS } from '../../src/db.js';
-import { queuePlan, queueLoad, cancelBatch, runBatchById, recoverOnStartup } from '../../src/runner.js';
+import { queuePlan, queueLoad, cancelBatch, runBatchById, recoverOnStartup, healStuckBatches } from '../../src/runner.js';
 import { normalizePlan, normalizeSchedule } from '../../src/plans.js';
 import { isAlive, sleep } from '../../src/util.js';
 import { commandLines } from '../../src/tools/procs.js';
@@ -284,4 +284,28 @@ test('a plan whose load test was deleted shows a skipped k6 step instead of sile
   assert.equal(k6.status, 'skipped');
   assert.match(k6.reason, /Load test #999999 no longer exists/);
   assert.equal(batch(id).status, 'partial');
+});
+
+test('a disk that fills during a batch stops it cleanly: the finished step is kept, the rest are skipped with the reason', async () => {
+  const id = queuePlan(plan({ urls: [u('fake=ok&slow=900&p=1'), u('fake=ok&p=2'), u('fake=ok&p=3')], runs: 1 }), 'manual');
+  const done = runBatchById(id);
+  for (let i = 0; i < 200 && !all("SELECT 1 FROM steps WHERE batch_id = ? AND tool = 'lighthouse' AND status = 'running'", id).length; i++) await sleep(25);
+  saveSettings({ minFreeDiskMB: 100000000 }); // the first audit is under way: from now on the disk counts as full
+  await done;
+  const [a, b, c] = steps(id, 'lighthouse');
+  assert.deepEqual([a.status, b.status, c.status], ['done', 'skipped', 'skipped']);
+  assert.match(b.reason, /Only \d+ MB of disk space left \(minimum 100000000 MB\)/);
+  assert.equal(batch(id).status, 'partial');
+  assert.match(batch(id).error, /disk space left/);
+  assert.equal(meas(id).length, 1, 'no audit was started on a full disk');
+  await assertClean();
+});
+
+test('a batch still marked running while the runner is idle (its close failed) is closed afterwards', () => {
+  const b = Number(run("INSERT INTO batches(plan_id, name, kind, trigger, status, config, created_at, started_at) VALUES (1, 'stuck', 'audit', 'manual', 'running', '{}', ?, ?)", now(), now()).lastInsertRowid);
+  run("INSERT INTO steps(batch_id, seq, tool, label, status) VALUES (?, 0, 'lighthouse', 'L', 'running'), (?, 1, 'lighthouse', 'L', 'pending')", b, b);
+  assert.ok(healStuckBatches() >= 1);
+  assert.equal(batch(b).status, 'interrupted');
+  assert.deepEqual(steps(b, 'lighthouse').map((x) => x.status), ['interrupted', 'skipped']);
+  assert.equal(healStuckBatches(), 0, 'nothing left to close');
 });

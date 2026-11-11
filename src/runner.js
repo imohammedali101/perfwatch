@@ -94,6 +94,13 @@ export function stallSeconds(progress, tool, settings, nowMs = Date.now()) {
   return Math.max(0, Math.round(age - limit));
 }
 
+// ---------- free disk space ----------
+/** Free space in the data folder in MB, or null when the platform cannot say. */
+function freeDiskMB() {
+  try { const st = fs.statfsSync(DATA_DIR); return (st.bavail * st.bsize) / 1048576; } catch { return null; }
+}
+const diskProblem = (freeMB, minMB) => (freeMB !== null && freeMB < minMB ? `Only ${Math.round(freeMB)} MB of disk space left (minimum ${minMB} MB)` : null);
+
 // ---------- startup ----------
 /** Ends a batch that can no longer continue, closing its open steps so nothing looks like it is still running. */
 function abandonBatch(id, status, error) {
@@ -117,8 +124,25 @@ export function startRunner() {
   setInterval(tick, 2000);
 }
 
+/**
+ * A batch still marked running while the runner is idle can only be one whose close failed (the database could not be
+ * written): it would show as live for ever and make the scheduler skip its plan at every slot. Close it now.
+ */
+export function healStuckBatches() {
+  if (busy) return 0;
+  const stuck = all("SELECT id FROM batches WHERE status = 'running'");
+  for (const b of stuck) {
+    try {
+      abandonBatch(b.id, 'interrupted', 'This batch could not be closed when it stopped, so it was closed afterwards. Results up to that point are kept.');
+      log(b.id, 'warn', 'Closed a batch that was left running');
+    } catch { /* still cannot write: the next tick tries again */ }
+  }
+  return stuck.length;
+}
+
 async function tick() {
   if (busy) return;
+  healStuckBatches();
   const b = get("SELECT * FROM batches WHERE status = 'queued' ORDER BY id LIMIT 1");
   if (b) await execute(b);
 }
@@ -128,7 +152,7 @@ async function execute(b) {
   try { await runBatch(b); } catch (e) {
     log(b.id, 'error', `Batch crashed: ${e.stack || e.message}`);
     try { ctx?.control.kill?.(); } catch { /* best effort */ }
-    abandonBatch(b.id, 'failed', String(e.message).slice(0, 500));
+    try { abandonBatch(b.id, 'failed', String(e.message).slice(0, 500)); } catch (e2) { console.error(`Could not close batch #${b.id} (${e2.message}); it is closed on a later tick`); }
   } finally { busy = false; ctx = null; }
 }
 
@@ -241,11 +265,9 @@ async function runBatch(b) {
   setProgress(id, { label: 'Pre-flight checks' });
   const notes = [];
   let fatal = null;
-  try {
-    const st = fs.statfsSync(DATA_DIR);
-    const freeMB = (st.bavail * st.bsize) / 1048576;
-    if (freeMB < s.minFreeDiskMB) fatal = `Only ${Math.round(freeMB)} MB of disk space left (minimum ${s.minFreeDiskMB} MB)`;
-  } catch { notes.push('Could not read free disk space'); }
+  const freeMB = freeDiskMB();
+  if (freeMB === null) notes.push('Could not read free disk space');
+  else fatal = diskProblem(freeMB, s.minFreeDiskMB);
 
   const lhSteps = steps.regions.flatMap((r) => r.lh);
   if (!fatal && lhSteps.length) {
@@ -311,6 +333,16 @@ async function runBatch(b) {
     for (const x of allSteps()) if (pending(x)) skip(x, 'Batch stopped by user');
     return true;
   };
+  // Free space is checked again before every step that writes, not only in pre-flight: a batch can run for hours, and once
+  // the database cannot be written the batch could not even be closed. The limit is read afresh, so raising it takes effect at once.
+  let diskMsg = null;
+  const lowDisk = () => {
+    diskMsg = diskProblem(freeDiskMB(), getSettings().minFreeDiskMB);
+    if (!diskMsg) return false;
+    for (const x of allSteps()) if (pending(x)) skip(x, diskMsg);
+    L(`${diskMsg}; the remaining steps of this batch are skipped`, 'error');
+    return true;
+  };
 
   // ---------- network path (DNS, TLS, redirects, CDN; 3 small requests per page) ----------
   for (const st of steps.probe) {
@@ -352,6 +384,7 @@ async function runBatch(b) {
   for (const st of steps.psi) {
     if (stopIfCancelled()) return finishBatch(id);
     if (!pending(st)) continue;
+    if (lowDisk()) return finishBatch(id, diskMsg);
     markStep(st.id, 'running', { runs_total: 1 });
     setProgress(id, { stepId: st.id, label: st.label });
     try {
@@ -393,6 +426,7 @@ async function runBatch(b) {
       for (const st of reg.lh) {
         if (stopIfCancelled()) break;
         if (!pending(st)) continue;
+        if (lowDisk()) break;
         const origin = originOf(st.url);
         if (down.has(origin)) { skip(st, down.get(origin)); continue; }
         if (tripped) { skip(st, tripped); continue; }
@@ -410,11 +444,13 @@ async function runBatch(b) {
       }
     }
     if (ctx.cancelled) return finishBatch(id);
+    if (diskMsg) return finishBatch(id, diskMsg);
   }
 
   // ---------- k6 (always last, always alone) ----------
   if (steps.k6 && pending(steps.k6) && k6Plan) {
     if (stopIfCancelled()) return finishBatch(id);
+    if (lowDisk()) return finishBatch(id, diskMsg);
     const st = steps.k6;
     markStep(st.id, 'running', { runs_total: 1 });
     L(`Load test starting: ${k6cfg.profile.type}, peak ${k6Plan.peakVUs} users, about ${Math.ceil(k6Plan.seconds / 60)} min`);
