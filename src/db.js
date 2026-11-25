@@ -133,19 +133,20 @@ function migrate() {
     console.log(`Database backed up to ${file} before upgrading.`);
   }
   for (const m of pending) {
-    db.exec('BEGIN IMMEDIATE');
     try {
-      m.up();
-      db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(m.version));
-      db.exec('COMMIT');
+      tx(() => { m.up(); db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(m.version)); });
       if (hasData) console.log(`Database upgraded to version ${m.version}: ${m.name}`);
     } catch (e) {
-      db.exec('ROLLBACK');
       throw new Error(`Database upgrade to version ${m.version} failed and was rolled back: ${e.message}`);
     }
   }
 }
 if (!READ_ONLY) migrate();
+
+/** Free space in the data folder in MB, or null when the platform cannot say. */
+export function freeDiskMB() {
+  try { const st = fs.statfsSync(DATA_DIR); return (st.bavail * st.bsize) / 1048576; } catch { return null; }
+}
 
 // ---------- query helpers ----------
 // Prepared statements are reused. Some SQL text varies (IN lists sized by batch count, LIMIT n),

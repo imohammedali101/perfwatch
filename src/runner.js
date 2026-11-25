@@ -4,7 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { Launcher } from 'chrome-launcher';
-import { all, get, run, tx, now, parse, log, getSettings, usage, DATA_DIR, DIRS, SCHEMA_VERSION } from './db.js';
+import { all, get, run, tx, now, parse, log, getSettings, usage, freeDiskMB, DATA_DIR, DIRS, SCHEMA_VERSION } from './db.js';
 import { DEVICES, NETWORKS } from './presets.js';
 import { runLighthouse } from './tools/lighthouse.js';
 import { cleanupOrphans } from './tools/procs.js';
@@ -95,10 +95,6 @@ export function stallSeconds(progress, tool, settings, nowMs = Date.now()) {
 }
 
 // ---------- free disk space ----------
-/** Free space in the data folder in MB, or null when the platform cannot say. */
-function freeDiskMB() {
-  try { const st = fs.statfsSync(DATA_DIR); return (st.bavail * st.bsize) / 1048576; } catch { return null; }
-}
 const diskProblem = (freeMB, minMB) => (freeMB !== null && freeMB < minMB ? `Only ${Math.round(freeMB)} MB of disk space left (minimum ${minMB} MB)` : null);
 
 // ---------- startup ----------

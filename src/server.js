@@ -68,16 +68,15 @@ function k6SecondsFor(cfg, s) {
   const p = get('SELECT config FROM k6_profiles WHERE id = ?', Number(cfg.k6ProfileId));
   return p ? buildPlan(normalizeProfile(parse(p.config)), s).plan.seconds : 0;
 }
-function planOut(p) {
-  const s = getSettings();
+function planOut(p, s) {
   const config = parse(p.config), schedule = parse(p.schedule);
   const est = normalizePlan(config, s, k6SecondsFor(config, s));
   return { id: p.id, name: p.name, enabled: !!p.enabled, config, schedule, scheduleText: describeSchedule(schedule),
     nextRun: p.enabled ? nextRun(p.id, schedule) : null, totalRuns: est.totalRuns, estMin: est.estMin, upTo: est.upTo, created_at: p.created_at, updated_at: p.updated_at };
 }
-function profileOut(p) {
-  const profile = parse(p.config), schedule = parse(p.schedule) || normalizeSchedule({}, getSettings()).schedule;
-  const { errors, plan } = buildPlan(normalizeProfile(profile), getSettings());
+function profileOut(p, s) {
+  const profile = parse(p.config), schedule = parse(p.schedule) || normalizeSchedule({}, s).schedule;
+  const { errors, plan } = buildPlan(normalizeProfile(profile), s);
   return { id: p.id, name: p.name, profile, errors, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps },
     schedule, enabled: !!schedule.enabled, scheduleText: describeSchedule(schedule), nextRun: schedule.enabled ? nextRun(`k6:${p.id}`, schedule) : null };
 }
@@ -88,15 +87,8 @@ const PROBLEM_STEPS = new Set(['failed', 'skipped', 'interrupted', 'cancelled'])
 function batchSummaries(rows) {
   if (!rows.length) return [];
   const ids = JSON.stringify(rows.map((r) => r.id)); // one constant statement text, whatever the number of batches
-  const steps = new Map(), phases = new Map();
-  for (const s of all('SELECT batch_id, tool, status, runs_done, runs_failed FROM steps WHERE batch_id IN (SELECT value FROM json_each(?))', ids)) {
-    if (!steps.has(s.batch_id)) steps.set(s.batch_id, []);
-    steps.get(s.batch_id).push(s);
-  }
-  for (const p of all('SELECT pb.batch_id, p.id, p.name FROM phases p JOIN phase_batches pb ON pb.phase_id = p.id WHERE pb.batch_id IN (SELECT value FROM json_each(?))', ids)) {
-    if (!phases.has(p.batch_id)) phases.set(p.batch_id, []);
-    phases.get(p.batch_id).push({ id: p.id, name: p.name });
-  }
+  const steps = Map.groupBy(all('SELECT batch_id, tool, status, runs_done, runs_failed FROM steps WHERE batch_id IN (SELECT value FROM json_each(?))', ids), (s) => s.batch_id);
+  const phases = Map.groupBy(all('SELECT pb.batch_id, p.id, p.name FROM phases p JOIN phase_batches pb ON pb.phase_id = p.id WHERE pb.batch_id IN (SELECT value FROM json_each(?))', ids), (p) => p.batch_id);
   return rows.map((b) => {
     const st = steps.get(b.id) || [];
     const runs = st.filter((x) => x.tool === 'lighthouse');
@@ -105,7 +97,7 @@ function batchSummaries(rows) {
       created_at: b.created_at, started_at: b.started_at, finished_at: b.finished_at, source: b.source,
       steps: { total: st.length, done: st.filter((x) => x.status === 'done').length, problems: st.filter((x) => PROBLEM_STEPS.has(x.status)).length },
       runs: { ok: runs.reduce((a, x) => a + (x.runs_done || 0), 0), failed: runs.reduce((a, x) => a + (x.runs_failed || 0), 0) },
-      phases: phases.get(b.id) || [],
+      phases: (phases.get(b.id) || []).map(({ id, name }) => ({ id, name })),
     };
   });
 }
@@ -226,7 +218,7 @@ route('GET', '/api/settings', async () => ({ settings: settingsOut(), storage: a
 route('PUT', '/api/settings', ({ body }) => { saveSettings(cleanSettings(body)); return { settings: settingsOut() }; });
 route('POST', '/api/backup', async () => ({ file: await backupNow(), storage: storageInfo() }));
 
-route('GET', '/api/plans', () => all('SELECT * FROM plans ORDER BY id').map(planOut));
+route('GET', '/api/plans', () => { const s = getSettings(); return all('SELECT * FROM plans ORDER BY id').map((p) => planOut(p, s)); });
 const savePlan = (body, id) => {
   const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
@@ -239,7 +231,7 @@ const savePlan = (body, id) => {
   const warnings = [...p.warnings, scheduleFit(p.estMin, sc.schedule)].filter(Boolean);
   if (id) run('UPDATE plans SET name = ?, config = ?, schedule = ?, enabled = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), id);
   else id = Number(run('INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), now()).lastInsertRowid);
-  return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id)), warnings };
+  return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id), s), warnings };
 };
 route('POST', '/api/plans/validate', ({ body }) => {
   const s = getSettings();
@@ -249,12 +241,12 @@ route('POST', '/api/plans/validate', ({ body }) => {
 });
 route('POST', '/api/plans', ({ body }) => savePlan(body));
 route('PUT', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); return savePlan(body, id); });
-route('PATCH', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); run('UPDATE plans SET enabled = ?, updated_at = ? WHERE id = ?', body.enabled ? 1 : 0, now(), id); return planOut(get('SELECT * FROM plans WHERE id = ?', id)); });
+route('PATCH', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); run('UPDATE plans SET enabled = ?, updated_at = ? WHERE id = ?', body.enabled ? 1 : 0, now(), id); return planOut(get('SELECT * FROM plans WHERE id = ?', id), getSettings()); });
 route('DELETE', '/api/plans/:id', ({ params }) => { run('DELETE FROM plans WHERE id = ?', int(params.id)); return { ok: true }; });
 // A second Run now while the first batch is still waiting or running reports that batch instead of stacking another.
 route('POST', '/api/plans/:id/run', ({ params }) => { const id = int(params.id); const busy = activeBatchFor({ planId: id }); return busy ? { batchId: busy.id, alreadyQueued: true } : { batchId: queuePlan(id, 'manual') }; });
 
-route('GET', '/api/k6profiles', () => all('SELECT * FROM k6_profiles ORDER BY id').map(profileOut));
+route('GET', '/api/k6profiles', () => { const s = getSettings(); return all('SELECT * FROM k6_profiles ORDER BY id').map((p) => profileOut(p, s)); });
 const saveProfile = (body, id) => {
   const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
@@ -265,7 +257,7 @@ const saveProfile = (body, id) => {
   if (errors.length) throw bad(errors[0], errors);
   if (id) run('UPDATE k6_profiles SET name = ?, config = ?, schedule = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(profile), JSON.stringify(sc.schedule), now(), id);
   else id = Number(run('INSERT INTO k6_profiles(name, config, schedule, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', name, JSON.stringify(profile), JSON.stringify(sc.schedule), now(), now()).lastInsertRowid);
-  return profileOut(get('SELECT * FROM k6_profiles WHERE id = ?', id));
+  return profileOut(get('SELECT * FROM k6_profiles WHERE id = ?', id), s);
 };
 route('POST', '/api/k6profiles/validate', ({ body }) => {
   const s = getSettings();
@@ -277,8 +269,8 @@ route('POST', '/api/k6profiles', ({ body }) => saveProfile(body));
 route('PUT', '/api/k6profiles/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM k6_profiles WHERE id = ?', id)) throw new HttpError(404, 'Load test profile not found'); return saveProfile(body, id); });
 route('DELETE', '/api/k6profiles/:id', ({ params }) => {
   const id = int(params.id);
-  const used = all('SELECT name, config FROM plans').filter((p) => parse(p.config)?.k6ProfileId === id);
-  if (used.length) throw bad(`Used by plan "${used[0].name}". Remove it from the plan first.`);
+  const used = get("SELECT name FROM plans WHERE CASE WHEN json_valid(config) THEN json_extract(config, '$.k6ProfileId') END = ?", id);
+  if (used) throw bad(`Used by plan "${used.name}". Remove it from the plan first.`);
   run('DELETE FROM k6_profiles WHERE id = ?', id); return { ok: true };
 });
 route('POST', '/api/k6profiles/:id/run', ({ params }) => { const id = int(params.id); const busy = activeBatchFor({ profileId: id }); return busy ? { batchId: busy.id, alreadyQueued: true } : { batchId: queueLoad(id, 'manual') }; });
@@ -318,10 +310,13 @@ route('DELETE', '/api/batches/:id', ({ params }) => {
 
 route('GET', '/api/results', ({ query }) => results(query));
 
-route('GET', '/api/phases', () => all('SELECT * FROM phases ORDER BY id').map((p) => {
-  const b = all('SELECT b.id, b.created_at FROM batches b JOIN phase_batches pb ON pb.batch_id = b.id WHERE pb.phase_id = ? ORDER BY b.created_at', p.id);
-  return { ...p, batchIds: b.map((x) => x.id), from: b[0]?.created_at ?? null, to: b[b.length - 1]?.created_at ?? null };
-}));
+route('GET', '/api/phases', () => {
+  const batches = Map.groupBy(all('SELECT pb.phase_id, b.id, b.created_at FROM phase_batches pb JOIN batches b ON b.id = pb.batch_id ORDER BY b.created_at'), (r) => r.phase_id);
+  return all('SELECT * FROM phases ORDER BY id').map((p) => {
+    const b = batches.get(p.id) || [];
+    return { ...p, batchIds: b.map((x) => x.id), from: b[0]?.created_at ?? null, to: b.at(-1)?.created_at ?? null };
+  });
+});
 const savePhase = (body, id) => {
   const name = String(body.name || '').trim().slice(0, 80);
   if (!name) throw bad('Give the phase a name.');

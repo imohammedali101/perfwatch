@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { backup as sqliteBackup } from 'node:sqlite';
-import { db, run, tx, now, log, getSettings, DIRS, DATA_DIR, DB_PATH } from './db.js';
+import { db, get, run, tx, now, log, getSettings, freeDiskMB, DIRS, DATA_DIR, DB_PATH } from './db.js';
 import { safeRmSync } from './util.js';
 
 const yieldToServer = () => new Promise((r) => setImmediate(r));
@@ -20,8 +20,7 @@ export function backupNow() {
     try {
       safeRmSync(part);
       await sqliteBackup(db, part, { rate: 256 });
-      fs.rmSync(file, { force: true });
-      fs.renameSync(part, file);
+      fs.renameSync(part, file); // replaces yesterday's copy of the same day in one step: no moment without a backup
     } catch (e) { safeRmSync(part); throw e; } finally { backupRunning = null; }
     const keep = getSettings().backupKeep;
     const files = fs.readdirSync(DIRS.backups).filter((f) => /^perfwatch-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
@@ -90,8 +89,7 @@ function artifactsMB() {
 export function storageInfo() {
   const size = (f) => (fs.existsSync(f) ? fs.statSync(f).size / 1048576 : 0);
   const dbMB = size(DB_PATH) + size(`${DB_PATH}-wal`);
-  let freeMB = null;
-  try { const st = fs.statfsSync(DATA_DIR); freeMB = (st.bavail * st.bsize) / 1048576; } catch { /* unsupported */ }
+  const freeMB = freeDiskMB();
   const backups = fs.readdirSync(DIRS.backups).filter((f) => f.endsWith('.db')).sort();
   return { dataDir: DATA_DIR, dbMB, artifactsMB: artifactsMB(), freeMB, backups };
 }
@@ -117,22 +115,22 @@ export function importBundle(bundle) {
   if (typeof bundle.bundleId !== 'string' || !bundle.bundleId.trim()) throw invalid('Bundle has no id (bundleId), so it could not be told apart from another one.');
   const slot = `import:${String(bundle.bundleId).slice(0, 180)}`;
   return tx(() => {
-    const exists = db.prepare('SELECT id FROM batches WHERE slot_id = ?').get(slot);
+    const exists = get('SELECT id FROM batches WHERE slot_id = ?', slot);
     if (exists) return { id: exists.id, duplicate: true };
-    const r = db.prepare(`INSERT INTO batches(name, kind, trigger, slot_id, status, config, env, error, source, created_at, started_at, finished_at)
-      VALUES (?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(`${str(b.name, 80) || 'Remote agent'} (imported)`, b.kind || 'audit', slot, FINAL_BATCH.includes(b.status) ? b.status : 'failed',
+    const r = run(`INSERT INTO batches(name, kind, trigger, slot_id, status, config, env, error, source, created_at, started_at, finished_at)
+      VALUES (?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, `${str(b.name, 80) || 'Remote agent'} (imported)`, b.kind || 'audit', slot, FINAL_BATCH.includes(b.status) ? b.status : 'failed',
       JSON.stringify(b.config || {}), JSON.stringify(b.env || {}), str(b.error, 500), str(bundle.bundleId, 200), ts(b.created_at) || now(), ts(b.started_at), ts(b.finished_at) || now());
     const batchId = Number(r.lastInsertRowid);
     const stepMap = new Map();
     for (const st of bundle.steps) {
-      const sr = db.prepare(`INSERT INTO steps(batch_id, seq, tool, label, url, device, network, region, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(batchId, intOr(st.seq), str(st.tool, 20) || 'unknown', str(st.label, 300) || '', str(st.url), str(st.device, 60), str(st.network, 60), str(st.region, 60),
+      const sr = run(`INSERT INTO steps(batch_id, seq, tool, label, url, device, network, region, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, batchId, intOr(st.seq), str(st.tool, 20) || 'unknown', str(st.label, 300) || '', str(st.url), str(st.device, 60), str(st.network, 60), str(st.region, 60),
         FINAL_STEP.includes(st.status) ? st.status : 'failed', intOr(st.runs_total), intOr(st.runs_done), intOr(st.runs_failed), str(st.reason, 500), ts(st.started_at), ts(st.finished_at));
       stepMap.set(st.id, Number(sr.lastInsertRowid));
     }
     for (const m of bundle.measurements) {
-      db.prepare(`INSERT INTO measurements(batch_id, step_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, artifact, error, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`).run(batchId, stepMap.get(m.step_id) ?? null, str(m.tool, 20) || 'unknown', str(m.url), str(m.device, 60), str(m.network, 60), str(m.region, 60),
+      run(`INSERT INTO measurements(batch_id, step_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, artifact, error, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`, batchId, stepMap.get(m.step_id) ?? null, str(m.tool, 20) || 'unknown', str(m.url), str(m.device, 60), str(m.network, 60), str(m.region, 60),
         intOr(m.run_index), m.warmup ? 1 : 0, m.ok ? 1 : 0, JSON.stringify(m.metrics ?? null), JSON.stringify(m.env ?? null), str(m.error, 500), ts(m.created_at) || now());
     }
     return { id: batchId, duplicate: false, measurements: bundle.measurements.length };

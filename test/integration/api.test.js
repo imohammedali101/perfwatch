@@ -253,3 +253,13 @@ test('an import bundle needs an id, and two different bundles are both kept', as
   assert.deepEqual([a.status, b.status, a.json.duplicate, b.json.duplicate], [200, 200, false, false]);
   assert.notEqual(a.json.id, b.json.id);
 });
+
+test('a load test that a plan uses cannot be deleted; once the plan is gone it can', async () => {
+  const prof = (await srv.api('POST', '/api/k6profiles', { name: 'In use', profile: { type: 'smoke', permission: true, journey: [{ name: 'Home', url: 'https://site.test/' }] } })).json;
+  const plan = (await srv.api('POST', '/api/plans', { name: 'Uses it', config: { urls: ['https://site.test/'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 1, k6ProfileId: prof.id }, schedule: {} })).json.plan;
+  const refused = await srv.api('DELETE', `/api/k6profiles/${prof.id}`);
+  assert.equal(refused.status, 400);
+  assert.match(refused.json.error, /Used by plan "Uses it"/);
+  await srv.api('DELETE', `/api/plans/${plan.id}`);
+  assert.equal((await srv.api('DELETE', `/api/k6profiles/${prof.id}`)).status, 200);
+});
