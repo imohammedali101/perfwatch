@@ -6,19 +6,12 @@ import assert from 'node:assert/strict';
 import { run, now } from '../../src/db.js';
 import { reportTask } from '../../src/report-task.js';
 import { startServer } from '../helpers/server.js';
+import { seedBatch } from '../helpers/seed.js';
 
-const PLAN = { urls: ['https://a.test/'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 5, warmup: false, method: 'simulate', regions: ['local'], psi: { enabled: false, strategies: ['mobile'] }, crux: { enabled: false } };
 const batches = [];
+const seed = (lcps, url) => batches.push(seedBatch(lcps, { url }));
 let srv, phase;
 
-function seed(lcps, url = 'https://a.test/') {
-  const b = Number(run("INSERT INTO batches(plan_id, name, kind, trigger, status, config, env, created_at, started_at, finished_at) VALUES (1, 'p', 'audit', 'schedule', 'done', ?, '{}', ?, ?, ?)",
-    JSON.stringify({ plan: { ...PLAN, urls: [url] } }), now(), now(), now()).lastInsertRowid);
-  const st = Number(run("INSERT INTO steps(batch_id, seq, tool, label, url, device, network, region, status, runs_total, runs_done) VALUES (?, 0, 'lighthouse', 'LH', ?, 'moto-g-power', 'slow-4g', 'local', 'done', 5, 5)", b, url).lastInsertRowid);
-  lcps.forEach((lcp, i) => run("INSERT INTO measurements(batch_id, step_id, tool, url, device, network, region, run_index, ok, metrics, env, created_at) VALUES (?, ?, 'lighthouse', ?, 'moto-g-power', 'slow-4g', 'local', ?, 1, ?, ?, ?)",
-    b, st, url, i, JSON.stringify({ score: 80, lcp, tbt: 50, cls: 0, fcp: 1000, si: 2000, ttfb: 100, tti: 3000, bytes: 500, requests: 20 }), JSON.stringify({ lighthouseVersion: '13.5.0', chromeVersion: '141.0.0.0', benchmarkIndex: 2000 }), now()));
-  batches.push(b);
-}
 
 before(async () => {
   seed([2000, 2010, 1990, 2005, 1995]); seed([2000, 2020, 1980, 2001, 1999]); seed([2600, 2610, 2590, 2605, 2595]); seed([1500, 1510, 1490], 'https://other.test/shop/');

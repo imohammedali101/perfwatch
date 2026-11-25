@@ -20,7 +20,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../test/helpers/server.js';
 import { startSite } from '../test/helpers/site.js';
 import { judgeMemory, judgeDashboard } from './soak-judge.js';
-import { chromeProcs } from './proc-util.js';
+import { chromeProcs, sleep } from './proc-util.js';
 
 const flag = (k) => process.argv.includes(`--${k}`);
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
@@ -29,7 +29,6 @@ const HOURS = Number(arg('hours', REAL ? 48 : 6)), SAMPLE_SEC = Number(arg('samp
 const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '');
 const OUT = path.resolve(arg('out', `soak-${REAL ? 'real' : 'fast'}-${stamp}.csv`));
 const JSON_OUT = arg('json') ? path.resolve(arg('json')) : null;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MB = 1048576;
 const pct = (xs, p) => { const s = xs.filter(Number.isFinite).sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] : null; };
 const median = (xs) => pct(xs, 50);
