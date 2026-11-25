@@ -299,7 +299,7 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
       stopping = true; stopReason = reason;
       const asked = address && await stopViaApi(address);
       if (!asked && process.platform !== 'win32') { try { child.kill('SIGINT'); } catch { /* ignore */ } } // graceful on POSIX
-      setTimeout(() => { if (!done) killTree(child.pid); }, asked || process.platform !== 'win32' ? 20000 : 0);
+      setTimeout(() => { if (!done) killTree(child.pid); }, asked || process.platform !== 'win32' ? 20000 : 0).unref(); // never keeps the process alive
     }
     control.kill = () => stop('Stopped by user');
 

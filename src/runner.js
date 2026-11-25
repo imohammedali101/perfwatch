@@ -157,6 +157,7 @@ export async function runBatchById(id) {
   const b = get('SELECT * FROM batches WHERE id = ?', id);
   if (!b) throw new Error(`Batch #${id} not found`);
   if (b.status !== 'queued') throw new Error(`Batch #${id} is ${b.status}, not queued`);
+  if (busy) throw new Error('A batch is already running; only one runs at a time'); // the same rule as the timer's tick, for every caller
   await execute(b);
 }
 

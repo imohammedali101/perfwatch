@@ -88,7 +88,9 @@ export function getLocalConfig() {
 }
 export function writeLocalConfig(patch) {
   const next = { ...getLocalConfig(), ...patch };
-  fs.writeFileSync(LOCAL_CONFIG_PATH, JSON.stringify(next, null, 2) + '\n');
+  const tmp = `${LOCAL_CONFIG_PATH}.tmp`; // written whole, then renamed over the old file: a crash cannot leave half a config
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n');
+  fs.renameSync(tmp, LOCAL_CONFIG_PATH);
   localCache = { mtime: -1, value: {} };
   return next;
 }

@@ -322,3 +322,14 @@ test('a PSI or CrUX step skipped for budget or a missing key does not make the b
   const withLoad = await runPlan({ urls: [u('fake=ok')], runs: 1, psi: { enabled: true, strategies: ['mobile'] }, k6ProfileId: k6 });
   assert.equal(batch(withLoad).status, 'partial');
 });
+
+test('one batch at a time holds for every entry point: a second runBatchById while one runs is refused, and the queued batch stays queued', async () => {
+  const first = queuePlan(plan({ urls: [u('fake=ok&slow=400&p=1')], runs: 1 }), 'manual');
+  const second = queuePlan(plan({ urls: [u('fake=ok&p=2')], runs: 1 }), 'manual');
+  const running = runBatchById(first);
+  await assert.rejects(runBatchById(second), /already running/);
+  assert.equal(batch(second).status, 'queued');
+  await running;
+  assert.equal(batch(first).status, 'done');
+  assert.deepEqual(cancelBatch(second), { ok: true });
+});
