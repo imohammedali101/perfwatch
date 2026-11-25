@@ -71,3 +71,21 @@ test('status poll while a large batch runs: time and SQL statements per poll', a
   assert.ok(body.current.attempts.length <= 6 && body.current.attempts.every((a) => a.step_id === current), 'only the current step is sent');
   assert.ok(res.text.length < 45 * 1024, `payload ${res.text.length} bytes`);
 });
+
+// The list endpoints must cost a fixed number of statements, not a few per item: 10 plans, 10 load tests and 8 phases here.
+test('list endpoints cost a constant number of SQL statements', async () => {
+  const prof = JSON.stringify({ type: 'smoke', permission: true, journey: [{ name: 'Home', url: 'https://site.test/' }] });
+  for (let i = 0; i < 10; i++) run('INSERT INTO k6_profiles(name, config, created_at, updated_at) VALUES (?, ?, ?, ?)', `k${i}`, prof, now(), now());
+  for (let i = 0; i < 8; i++) {
+    const ph = Number(run("INSERT INTO phases(name, created_at) VALUES (?, ?)", `ph${i}`, now()).lastInsertRowid);
+    run('INSERT INTO phase_batches SELECT ?, id FROM batches LIMIT 3', ph);
+  }
+  const calls = async () => (await srv.api('GET', '/api/diagnostics')).json.sqlCalls;
+  const cost = async (path) => { await srv.api('GET', path); const c0 = await calls(); const r = await srv.api('GET', path); assert.equal(r.status, 200); return { n: (await calls()) - c0, body: r.json }; };
+  const plans = await cost('/api/plans'), phases = await cost('/api/phases'), loads = await cost('/api/k6profiles');
+  console.log(`statements per request: plans (${plans.body.length}) ${plans.n}, phases (${phases.body.length}) ${phases.n}, load tests (${loads.body.length}) ${loads.n}`);
+  assert.ok(plans.n <= 3, `GET /api/plans: ${plans.n} statements for ${plans.body.length} plans`);
+  assert.ok(phases.n <= 3, `GET /api/phases: ${phases.n} statements for ${phases.body.length} phases`);
+  assert.ok(loads.n <= 3, `GET /api/k6profiles: ${loads.n} statements for ${loads.body.length} load tests`);
+  assert.ok(phases.body.every((x) => x.batchIds.length === 3 && x.from && x.to), 'each phase still lists its batches and its time span');
+});

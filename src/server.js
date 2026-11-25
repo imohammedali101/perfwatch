@@ -14,6 +14,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { startScheduler, scheduledJobs, nextRun } from './scheduler.js';
 import { reportRuns, assertReportSize } from './reports.js';
 import { reportTask } from './report-task.js';
+import { pipeline } from 'node:stream';
 import { startMaintenance, backupNow, storageInfo, importBundle } from './maintenance.js';
 import { safeRmSync } from './util.js';
 
@@ -356,7 +357,7 @@ route('GET', '/api/reports/:scope/:id', async ({ params, query, res }) => {
   if (query.download) return send(res, 200, r.markdown, 'text/markdown; charset=utf-8', dl('md'));
   return reportOf(r);
 });
-route('POST', '/api/import', ({ body }) => { try { return importBundle(body); } catch (e) { throw bad(e.message); } });
+route('POST', '/api/import', ({ body }) => importBundle(body)); // a bad bundle is a 400 (importBundle says so); a database failure is a logged 500
 
 // Event-loop delay: how long requests and timers wait behind synchronous work (reports, backups).
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
@@ -383,7 +384,7 @@ function serveStatic(res, file) {
   const p = path.join(PUBLIC, file);
   if (!p.startsWith(PUBLIC) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) return send(res, 404, 'Not found', 'text/plain');
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(p)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...SEC_HEADERS });
-  fs.createReadStream(p).pipe(res);
+  pipeline(fs.createReadStream(p), res, () => {}); // a file that vanishes mid-read closes the response instead of raising an uncaught error
 }
 
 // ---------- request handling ----------
@@ -391,7 +392,8 @@ const server = http.createServer(async (req, res) => {
   try {
     const hostname = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
     if (!['localhost', '127.0.0.1', '::1', ...EXTRA_HOSTNAMES].includes(hostname)) return send(res, 421, 'Unknown host. Add it to PERFWATCH_ALLOWED_HOSTNAMES to allow it.', 'text/plain');
-    const url = new URL(req.url, 'http://localhost');
+    let url;
+    try { url = new URL(req.url, 'http://localhost'); } catch { return send(res, 400, 'Bad request', 'text/plain'); } // anonymous junk is not a fault
     const p = url.pathname;
     if (p === '/api/health') return send(res, 200, { ok: true, ...errorStats() });
     if (p.startsWith('/assets/')) return serveStatic(res, p.slice(1));

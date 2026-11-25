@@ -105,13 +105,16 @@ const str = (v, max = 2000) => (v == null ? null : String(v).slice(0, max));
 const intOr = (v, d = 0) => (Number.isInteger(v) ? v : d);
 const ts = (v) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null);
 
-/** Imports a bundle from a remote agent. Duplicate bundles are ignored. */
+/** Imports a bundle from a remote agent. Duplicate bundles are ignored. A bad bundle is a 400; any other error is a real failure. */
 export function importBundle(bundle) {
-  if (bundle?.format !== 'perfwatch-bundle' || bundle.version !== 1) throw new Error('This file is not a PerfWatch result bundle (version 1).');
+  const invalid = (message) => Object.assign(new Error(message), { status: 400, expected: true });
+  if (bundle?.format !== 'perfwatch-bundle' || bundle.version !== 1) throw invalid('This file is not a PerfWatch result bundle (version 1).');
   const b = bundle.batch;
-  if (!b || typeof b !== 'object' || !Array.isArray(bundle.measurements) || !Array.isArray(bundle.steps)) throw new Error('Bundle is missing its batch, steps or measurements.');
-  if (bundle.measurements.length > MAX_ROWS || bundle.steps.length > MAX_ROWS) throw new Error(`Bundle is too large (more than ${MAX_ROWS} rows).`);
-  if (!['audit', 'load'].includes(b.kind ?? 'audit')) throw new Error('Bundle has an unknown batch kind.');
+  if (!b || typeof b !== 'object' || !Array.isArray(bundle.measurements) || !Array.isArray(bundle.steps)) throw invalid('Bundle is missing its batch, steps or measurements.');
+  if (bundle.measurements.length > MAX_ROWS || bundle.steps.length > MAX_ROWS) throw invalid(`Bundle is too large (more than ${MAX_ROWS} rows).`);
+  if (!['audit', 'load'].includes(b.kind ?? 'audit')) throw invalid('Bundle has an unknown batch kind.');
+  // Without an id every such bundle would share the slot "import:undefined", and all but the first would be dropped as duplicates.
+  if (typeof bundle.bundleId !== 'string' || !bundle.bundleId.trim()) throw invalid('Bundle has no id (bundleId), so it could not be told apart from another one.');
   const slot = `import:${String(bundle.bundleId).slice(0, 180)}`;
   return tx(() => {
     const exists = db.prepare('SELECT id FROM batches WHERE slot_id = ?').get(slot);

@@ -15,13 +15,12 @@ export function lineSplitter(onLine) {
   };
 }
 
+/** fetch with a deadline that also covers reading the body: a server that sends headers and then stalls must not hang the caller. */
 export async function fetchWithTimeout(url, opts = {}, ms = 15000) {
-  const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(new Error(`Timed out after ${Math.round(ms / 1000)}s`)), ms);
   try {
-    return await fetch(url, { ...opts, signal: ac.signal });
-  } finally {
-    clearTimeout(t);
+    return await fetch(url, { ...opts, signal: AbortSignal.timeout(ms) });
+  } catch (e) {
+    throw e?.name === 'TimeoutError' ? new Error(`Timed out after ${Math.round(ms / 1000)}s`) : e;
   }
 }
 

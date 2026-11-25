@@ -233,3 +233,23 @@ test('a plan estimate counts its load test, and a plan or load test that cannot 
   const load = (await srv.api('POST', '/api/k6profiles/validate', { profile: prof.profile, schedule: { enabled: true, mode: 'interval', intervalMin: 15 } })).json;
   assert.match(load.warnings.join(' '), /repeats every 15 min/);
 });
+
+test('a request path that is not a URL is a bad request, not a server fault, and is not logged as an error', async () => {
+  const before = (await srv.api('GET', '/api/health', undefined, { auth: false })).json.errors24h;
+  for (const p of ['//', 'http://']) {
+    const r = await raw(p, { headers: { authorization: 'none' } }); // no valid token: nothing may depend on being signed in
+    assert.equal(r.status, 400, `${p}: ${r.body}`);
+  }
+  assert.equal((await srv.api('GET', '/api/health', undefined, { auth: false })).json.errors24h, before);
+});
+
+test('an import bundle needs an id, and two different bundles are both kept', async () => {
+  const bundle = (id) => ({ format: 'perfwatch-bundle', version: 1, ...(id ? { bundleId: id } : {}), batch: { name: 'b', kind: 'audit', status: 'done', config: {} }, steps: [], measurements: [] });
+  const none = await srv.api('POST', '/api/import', bundle(null));
+  assert.equal(none.status, 400);
+  assert.match(none.json.error, /no id/i);
+  assert.equal((await srv.api('POST', '/api/import', bundle(''))).status, 400);
+  const a = await srv.api('POST', '/api/import', bundle('id-a')), b = await srv.api('POST', '/api/import', bundle('id-b'));
+  assert.deepEqual([a.status, b.status, a.json.duplicate, b.json.duplicate], [200, 200, false, false]);
+  assert.notEqual(a.json.id, b.json.id);
+});
