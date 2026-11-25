@@ -23,7 +23,7 @@ delete process.env.PERFWATCH_LH_CHILD;
 const { all, run, now } = await import('../src/db.js');
 const { queuePlan, runBatchById } = await import('../src/runner.js');
 const { normalizePlan, normalizeSchedule } = await import('../src/plans.js');
-const { assessChange, quantile } = await import('../src/stats.js');
+const { assessChange, quantile, varianceComponents } = await import('../src/stats.js');
 const { METRICS } = await import('../src/presets.js');
 const { startSite } = await import('../test/helpers/site.js');
 
@@ -107,6 +107,17 @@ const evs = [evaluate(RUNS), ...(RUNS > 5 ? [evaluate(5)] : [])];
 for (const ev of evs) print(ev);
 console.log('(Only the first metric of each regression must be caught every time; the others show how often a smaller knock-on effect is visible.)');
 
+// Real within-batch and between-batch variation, from every measured run: ICC near 0 means the runs of one batch are
+// independent; a high ICC means they share conditions, and pooling them (as a comparison of two single batches does) overstates the evidence.
+const raw = Object.fromEntries(Object.entries(PAGES).map(([name, url]) => [name, Object.fromEntries(METRIC_IDS.map((m) => [m, batches.map((b) => samples(b, url, m, RUNS))]))]));
+const variance = Object.fromEntries(Object.entries(raw).map(([name, byMetric]) => [name, Object.fromEntries(METRIC_IDS.map((m) => [m, varianceComponents(byMetric[m])]))]));
+console.log('\nVariation within a batch and between batches (ICC = share of variance common to the runs of one batch)');
+console.log('page          metric  within SD  between SD   ICC');
+for (const [name, byMetric] of Object.entries(variance)) for (const m of ['lcp', 'fcp', 'tbt', 'ttfb', 'score']) {
+  const x = byMetric[m];
+  if (x) console.log(`${name.padEnd(13)} ${m.padEnd(7)} ${Math.sqrt(x.within).toFixed(2).padStart(9)}  ${Math.sqrt(x.between).toFixed(2).padStart(10)}  ${x.icc.toFixed(2).padStart(5)}`);
+}
+
 const full = evs[0];
 const falseAlarmFail = Object.entries(full.aa).filter(([, x]) => x.pairs && x.alarms / x.pairs > 0.05).map(([m]) => m);
 const missed = full.detection.filter((d) => d.primary && d.worse < d.n).map((d) => `${d.regression} (${d.metric}: ${d.worse}/${d.n})`);
@@ -120,7 +131,7 @@ if (JSON_OUT) {
   const failedAttempts = all("SELECT COUNT(*) AS n FROM measurements WHERE tool = 'lighthouse' AND ok = 0")[0].n;
   fs.writeFileSync(JSON_OUT, JSON.stringify({
     verdict: pass ? 'PASS' : 'FAIL', fails: [...falseAlarmFail.map((m) => `false alarms above 5% for ${m}`), ...missed.map((x) => `known regression not always caught: ${x}`)],
-    batches: BATCHES, runs: RUNS, evaluations: evs, mde: Object.fromEntries(METRIC_IDS.map((m) => [m, METRICS[m].mde])),
+    batches: BATCHES, runs: RUNS, evaluations: evs, variance, raw, mde: Object.fromEntries(METRIC_IDS.map((m) => [m, METRICS[m].mde])),
     batchSec: { p50: med(batchSec), max: Math.max(...batchSec), first: batchSec[0], last: batchSec.at(-1) },
     failedAttempts, benchmarkIndex: bench.length ? { n: bench.length, median: med(bench), min: Math.min(...bench), max: Math.max(...bench) } : null,
   }, null, 2));

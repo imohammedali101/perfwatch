@@ -1,7 +1,7 @@
 import '../helpers/tmpdata.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { quantile, summarize, rate, mannWhitneyU, assessChange, labGroups, verdict, median, fmt } from '../../src/stats.js';
+import { quantile, summarize, rate, mannWhitneyU, assessChange, labGroups, verdict, median, fmt, varianceComponents } from '../../src/stats.js';
 import { METRICS } from '../../src/presets.js';
 import { lhRun } from '../helpers/factory.js';
 
@@ -129,4 +129,20 @@ test('detectableChange: textbook minimum detectable difference from the spread',
   const r = assessChange(METRICS.lcp, a, [700, 705, 770, 775, 780]);
   assert.equal(r.assessment, 'Within noise');
   assert.ok(r.detectable > r.threshold);
+});
+
+test('varianceComponents: separates variation between batches from variation between runs of one batch', () => {
+  // Exact by construction: three batches whose runs are (m-1, m, m+1): within variance 1, batch means 100, 110, 120.
+  const g = [[99, 100, 101], [109, 110, 111], [119, 120, 121]];
+  const v = varianceComponents(g);
+  close(v.within, 1); close(v.between, 100 - 1 / 3); close(v.icc, (100 - 1 / 3) / (100 - 1 / 3 + 1)); assert.deepEqual([v.k, v.n], [3, 9]);
+  // Identical batches have no between-batch variance, whatever their run noise.
+  const same = varianceComponents([[1, 2, 3], [3, 1, 2], [2, 3, 1]]);
+  close(same.between, 0); close(same.icc, 0);
+  // Not enough data to say anything: a single batch, or batches of one run.
+  assert.equal(varianceComponents([[1, 2, 3]]), null);
+  assert.equal(varianceComponents([[1], [2], [3]]), null);
+  // Unbalanced groups and non-numbers are tolerated.
+  const u = varianceComponents([[10, 11, 12, 13], [20, 21, NaN], [30, 31, 32]]);
+  assert.ok(u.icc > 0.95 && u.k === 3 && u.n === 9, JSON.stringify(u));
 });

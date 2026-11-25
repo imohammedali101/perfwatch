@@ -110,6 +110,23 @@ export function detectableChange(aSamples, bSamples) {
   return 2.8 * sigma * Math.sqrt(2 / Math.min(a.length, b.length));
 }
 
+/**
+ * How the variation in repeated measurements splits between batches and between runs of one batch, from a table of
+ * runs per batch (one-way analysis of variance, unbalanced-safe). `icc` is the share of the variance that the runs
+ * of one batch have in common: 0 means runs are independent, and higher means pooling them overstates the evidence.
+ * Null when there are fewer than 2 batches or no batch has 2 runs.
+ */
+export function varianceComponents(groups) {
+  const g = groups.map((xs) => xs.filter(Number.isFinite)).filter((xs) => xs.length);
+  const k = g.length, n = g.reduce((a, xs) => a + xs.length, 0);
+  if (k < 2 || n <= k) return null;
+  const means = g.map((xs) => xs.reduce((a, b) => a + b, 0) / xs.length), grand = g.reduce((a, xs, i) => a + means[i] * xs.length, 0) / n;
+  const ssb = g.reduce((a, xs, i) => a + xs.length * (means[i] - grand) ** 2, 0), ssw = g.reduce((a, xs, i) => a + xs.reduce((b, x) => b + (x - means[i]) ** 2, 0), 0);
+  const msb = ssb / (k - 1), msw = ssw / (n - k), n0 = (n - g.reduce((a, xs) => a + xs.length ** 2, 0) / n) / (k - 1);
+  const between = Math.max(0, (msb - msw) / n0);
+  return { within: msw, between, icc: between + msw > 0 ? between / (between + msw) : 0, k, n };
+}
+
 export function assessChange(def, aSamples, bSamples, minSamples = 5) {
   const a = median(aSamples), b = median(bSamples);
   if (a == null || b == null) return null;
