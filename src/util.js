@@ -3,6 +3,18 @@ import fs from 'node:fs';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Splits a stream of text chunks into lines. A chunk can end in the middle of a line, so a line is held back until its end
+ * arrives; call end() when the stream closes to flush the last one.
+ */
+export function lineSplitter(onLine) {
+  let rest = '';
+  return {
+    push(chunk) { const lines = (rest + chunk).split(/\r?\n|\r/); rest = lines.pop(); for (const l of lines) onLine(l); },
+    end() { if (rest) onLine(rest); rest = ''; },
+  };
+}
+
 export async function fetchWithTimeout(url, opts = {}, ms = 15000) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(new Error(`Timed out after ${Math.round(ms / 1000)}s`)), ms);

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { K6_TYPES } from '../presets.js';
-import { validUrl, killTree, runCommand, safeRmSync, fetchWithTimeout } from '../util.js';
+import { validUrl, killTree, runCommand, safeRmSync, fetchWithTimeout, lineSplitter } from '../util.js';
 import { trackChild } from './procs.js';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'k6-script.js');
@@ -304,28 +304,26 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
     control.kill = () => stop('Stopped by user');
     if (stopEarly) stop('Stopped by user');
 
-    const handle = (buf) => {
-      const text = buf.toString();
-      tail = (tail + text).slice(-4000);
-      for (const line of text.split(/\r?\n|\r/)) {
-        const l = line.trim();
-        if (!l) continue;
-        const pm = l.match(/running \((?:(\d+)h)?(?:(\d+)m)?([\d.]+)s\), (\d+)\/(\d+) VUs, (\d+) complete/);
-        if (pm) {
-          const p = { elapsedSec: (+pm[1] || 0) * 3600 + (+pm[2] || 0) * 60 + parseFloat(pm[3]), vus: +pm[4], iterations: +pm[6] };
-          progressSamples.push({ t: p.elapsedSec, it: p.iterations });
-          onProgress(p);
-        }
-        else if (/level=(error|warning)/.test(l)) {
-          // k6 warns once per failed request; on a failing site that is thousands per second. Keep a sample.
-          if (warned < MAX_WARNINGS) { warned++; onLine(l.replace(/^time="[^"]+"\s*/, '')); } else suppressed++;
-        }
+    const handleLine = (line) => {
+      const l = line.trim();
+      if (!l) return;
+      const pm = l.match(/running \((?:(\d+)h)?(?:(\d+)m)?([\d.]+)s\), (\d+)\/(\d+) VUs, (\d+) complete/);
+      if (pm) {
+        const p = { elapsedSec: (+pm[1] || 0) * 3600 + (+pm[2] || 0) * 60 + parseFloat(pm[3]), vus: +pm[4], iterations: +pm[6] };
+        progressSamples.push({ t: p.elapsedSec, it: p.iterations });
+        onProgress(p);
+      } else if (/level=(error|warning)/.test(l)) {
+        // k6 warns once per failed request; on a failing site that is thousands per second. Keep a sample.
+        if (warned < MAX_WARNINGS) { warned++; onLine(l.replace(/^time="[^"]+"\s*/, '')); } else suppressed++;
       }
     };
-    child.stdout.on('data', handle);
-    child.stderr.on('data', handle);
+    // Each stream has its own line buffer: a chunk can end mid-line, and a line cut in two would be lost or miscounted.
+    const reader = () => { const split = lineSplitter(handleLine); return { data: (buf) => { const t = buf.toString(); tail = (tail + t).slice(-4000); split.push(t); }, end: split.end }; };
+    const stdoutLines = reader(), stderrLines = reader();
+    child.stdout.on('data', stdoutLines.data);
+    child.stderr.on('data', stderrLines.data);
     child.on('error', (e) => finish(-1, `Could not start k6 (${e.message}). Install k6 and set its path in Settings.`));
-    child.on('close', (code) => finish(code));
+    child.on('close', (code) => { stdoutLines.end(); stderrLines.end(); finish(code); });
 
     function finish(code, err) {
       if (done) return;
