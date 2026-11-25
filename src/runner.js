@@ -287,9 +287,21 @@ async function runBatch(b) {
     }
   }
   if (!fatal && steps.psi.length) {
-    const left = s.psiDailyBudget - usage('psi');
-    steps.psi.forEach((x, i) => { if (i >= left) skip(x, `Daily PSI budget used (${s.psiDailyBudget}/day)`); });
-    if (left < steps.psi.length) notes.push(`PSI budget allows ${Math.max(0, left)} of ${steps.psi.length} calls`);
+    // A step is skipped when a fresh result for that page already exists (from this plan or any other), then by budget.
+    // Only steps that will really be asked use up the budget: one already skipped as unreachable does not.
+    let left = s.psiDailyBudget - usage('psi'), wanted = 0, allowed = 0;
+    const hours = plan.psi?.everyHours || 0;
+    for (const x of steps.psi) {
+      if (get('SELECT status FROM steps WHERE id = ?', x.id)?.status !== 'pending') continue;
+      if (hours) {
+        const last = get("SELECT MAX(created_at) AS at FROM measurements WHERE tool = 'psi' AND ok = 1 AND url = ? AND device = ?", x.url, x.device)?.at;
+        const age = last ? (Date.now() - Date.parse(last)) / 3600e3 : Infinity;
+        if (age < hours) { skip(x, `PSI ran ${age < 1 ? 'less than an hour' : `${Math.floor(age)} h`} ago (this plan asks for it every ${hours} h)`); continue; }
+      }
+      wanted++;
+      if (left > 0) { left--; allowed++; } else skip(x, `Daily PSI budget used (${s.psiDailyBudget}/day)`);
+    }
+    if (allowed < wanted) notes.push(`PSI budget allows ${allowed} of ${wanted} calls`);
     if (!s.googleApiKey) notes.push('No Google API key: PSI uses the small shared quota and may be refused');
   }
   if (!fatal && steps.crux.length && !s.googleApiKey) { for (const x of steps.crux) skip(x, 'CrUX needs a Google API key (Settings)'); notes.push('CrUX skipped: no API key'); }

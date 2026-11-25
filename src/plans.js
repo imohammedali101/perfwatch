@@ -35,7 +35,9 @@ export function normalizePlan(input = {}, settings, k6Seconds = 0) {
     method: input.method === 'devtools' ? 'devtools' : 'simulate',
     regions,
     regionLabel: input.regionLabel ? String(input.regionLabel).replace(/[^a-z0-9\-_]/gi, '').slice(0, 30) : null,
-    psi: { enabled: !!input.psi?.enabled, strategies: strategies.length ? strategies : ['mobile'] },
+    // everyHours: ask PSI for a page at most this often (0 = on every batch). With a frequent plan and the daily budget,
+    // PSI would otherwise run only in the first batches after midnight UTC.
+    psi: { enabled: !!input.psi?.enabled, strategies: strategies.length ? strategies : ['mobile'], everyHours: Math.min(168, Math.max(0, Math.round(Number(input.psi?.everyHours)) || 0)) },
     crux: { enabled: !!input.crux?.enabled },
     probe: { enabled: input.probe?.enabled !== false }, // network path check; on unless switched off
     priority: ['critical', 'low'].includes(input.priority) ? input.priority : 'normal', // who goes first when batches are waiting

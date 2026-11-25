@@ -342,3 +342,34 @@ test('the next batch is the most important waiting one, oldest first within a pr
   assert.deepEqual(order, [critical, normal1, normal2, low]);
   assert.equal(nextQueuedBatch(), undefined);
 });
+
+function seedPsiResult(url, hoursAgo) {
+  const b = Number(run("INSERT INTO batches(name, kind, trigger, status, config, created_at, finished_at) VALUES ('older', 'audit', 'manual', 'done', '{}', ?, ?)", now(), now()).lastInsertRowid);
+  run("INSERT INTO measurements(batch_id, tool, url, device, network, region, run_index, warmup, ok, metrics, created_at) VALUES (?, 'psi', ?, 'psi-mobile', 'psi', 'google', 0, 0, 1, '{}', ?)", b, url, new Date(Date.now() - hoursAgo * 3600e3).toISOString());
+}
+
+test('PSI is not asked again for a page with a fresh result: the plan\'s interval applies, a result from any plan counts, and 0 means every batch', async () => {
+  saveSettings({ psiDailyBudget: 0 }); // a step that passes the interval check ends as a budget skip: no call to Google is made
+  const psi = (everyHours) => ({ enabled: true, strategies: ['mobile'], everyHours });
+  const fresh = u('fake=ok&p=psi-fresh'), stale = u('fake=ok&p=psi-stale'), always = u('fake=ok&p=psi-always');
+  seedPsiResult(fresh, 1); seedPsiResult(stale, 7); seedPsiResult(always, 1);
+  const a = await runPlan({ urls: [fresh], runs: 1, psi: psi(6) });
+  assert.equal(steps(a, 'psi')[0].status, 'skipped');
+  assert.match(steps(a, 'psi')[0].reason, /PSI ran 1 h ago \(this plan asks for it every 6 h\)/);
+  assert.equal(batch(a).status, 'done', 'a skipped PSI step does not make the batch partial');
+  assert.match(steps(await runPlan({ urls: [stale], runs: 1, psi: psi(6) }), 'psi')[0].reason, /Daily PSI budget/, '7 hours old: due again, so only the budget stops it');
+  assert.match(steps(await runPlan({ urls: [always], runs: 1, psi: psi(0) }), 'psi')[0].reason, /Daily PSI budget/, 'no interval: asked on every batch');
+});
+
+test('the PSI budget is spent on pages that will be asked, not on pages that were already skipped as unreachable', async () => {
+  saveSettings({ psiDailyBudget: 1 });
+  const real = globalThis.fetch;
+  globalThis.fetch = (url, opts) => (String(url).includes('googleapis.com') ? Promise.resolve(new Response('{"error":{"message":"stubbed"}}', { status: 400 })) : real(url, opts));
+  try {
+    const id = await runPlan({ urls: [`${site.origin}/broken`, u('fake=ok&p=psi-budget')], runs: 1, psi: { enabled: true, strategies: ['mobile'], everyHours: 0 } });
+    const [broken, good] = steps(id, 'psi');
+    assert.match(broken.reason, /not reachable/);
+    assert.equal(good.status, 'failed', 'the reachable page was asked (the stub refuses), not skipped for budget');
+    assert.doesNotMatch(good.reason || '', /budget/);
+  } finally { globalThis.fetch = real; }
+});

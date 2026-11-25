@@ -115,3 +115,8 @@ test('capacityWarnings: a long plan that keeps a frequent one waiting, and a day
   // Plans or load tests that do not run on a schedule are not part of the load.
   assert.deepEqual(capacityWarnings([{ name: 'Manual', estMin: 600, schedule: { enabled: false, mode: 'interval', intervalMin: 15, times: [], days: [] } }]), []);
 });
+
+test('psi.everyHours: 0 (every batch) by default, whole hours up to a week, nonsense is 0', () => {
+  const at = (v) => normalizePlan({ ...ok, psi: { enabled: true, everyHours: v } }, S).config.psi.everyHours;
+  assert.deepEqual([at(undefined), at(6), at(500), at(-3), at('x')], [0, 6, 168, 0, 0]);
+});
