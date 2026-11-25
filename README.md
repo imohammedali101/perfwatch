@@ -122,6 +122,8 @@ PerfWatch uses the **median** because one slow run (a CPU spike, a slow server r
 
 A **phase** is a named group of batches, such as *Baseline* and *After image optimisation*. Create one under **Reports and phases → New phase** and tick its batches. Membership can change at any time. Reports are recalculated from the raw runs instantly and nothing is re-tested.
 
+**Known-good baseline.** Mark one phase as the baseline (tick *Use as the known-good baseline* in the phase form; it needs at least 4 batches measured the same way). Every batch report is then also judged against it, in an extra section *Against the baseline*. The rolling reference below follows your page, so a slow decline can become its "normal"; the baseline does not move. The section shows, per test, the baseline value, the range it varies in, this batch, and how far the recent batches have drifted from the baseline, and it names a *Gradual decline* when they sit beyond the metric's minimum change on the wrong side. Its verdicts use the same calibrated rule and are left out when fewer than 3 baseline batches were measured alike. In the simulation (`node scripts/simulate-stats.js`), a page losing a quarter of the minimum change per batch is caught 25–47% of the time on a noisy metric and always on a quiet one by a 6-batch baseline, against 8–12% and about 1–4% by the rolling reference, with false alarms of 3% or less.
+
 **Compare** puts 2 to 12 batches or phases side by side. A comparison shows:
 
 - **At a glance:** one row per column with the median score, LCP, TBT and CLS across the tests present in *every* column, so each column describes the same pages.
@@ -172,9 +174,11 @@ Set pass limits (95th and 99th percentile response time, failed requests, checks
 
 **Running it:** press **Run** on the Load tests page, attach it to a plan so it runs after the audits, or give it a **schedule of its own** in the load-test form. A scheduled load test runs as its own batch, independent of any plan, and sends its traffic unattended, so keep it small and point it only at sites you own. **Clone** copies an existing load test as a starting point.
 
-**Is the result really about your site?** The report checks three things that quietly make a load test measure something else, and warns you:
+**Every load test gets one verdict.** *Valid*: the site was measured and every limit held. *Failed*: the site was measured and a limit was not met (or a breakpoint test stopped the ramp). *Inconclusive*: something other than the site shaped the result, so no capacity figure is printed. A constant-rate test is also inconclusive when it did not reach its target rate (*Target rate reached at least*, default 95%), because the offered load was then not what you asked for.
 
-- **Your own computer was the bottleneck.** Its CPU is sampled during the test; above 80% on average the response times may be your machine's. k6's count of journeys it could not start is shown too.
+**Is the result really about your site?** The verdict checks the things that quietly make a load test measure something else, and the report says which one applied:
+
+- **Your own computer was the bottleneck.** Its CPU is sampled during the test; above 80% on average (or 95% at a peak) the response times may be your machine's. k6's count of journeys it could not start is shown too.
 - **You tested the CDN, not your server.** Responses are counted as cache hits or misses from the CDN's headers.
 - **The host started refusing you.** 403 and 429 answers are counted separately, because a "breaking point" caused by rate limiting is your host's protection, not your capacity.
 
@@ -325,7 +329,7 @@ The tests use Node's built-in runner, so no test framework is installed.
 
 | Command | What it proves | Time |
 |---|---|---|
-| `npm test` | 226 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
+| `npm test` | 260 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
 | `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
 | `npm run test:perf` | Report build time on 12,000 runs, cost of the endpoints the dashboard polls (including SQL statements per poll while a large batch runs), and a year-scale benchmark (35,040 batches) with time, freeze and memory budgets for Results, reports, backup and start-up. | ~1 min |
 | `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%), detection of known +300 ms regressions, and how much variation the runs of one batch share (ICC). With `--url https://your.site/` it measures your own page (false alarms and ICC only). Suggests minimum-change values. | 30–90 min |
@@ -334,6 +338,8 @@ The tests use Node's built-in runner, so no test framework is installed.
 | `npm run k6:capacity` | Real k6 against a server of known capacity: checks capacity figures and counters. | ~30 min |
 | `npm run faults:real` | Real-stack fault injection: kill -9 mid-audit and mid-k6, Stop, site outage, second server. | ~20 min |
 | `npm run campaign` | All of the above in sequence, unattended (about 4 hours), with a ranked findings report in `campaign-results/`. `--smoke` runs a 25-minute version; `--verify` runs only endurance and soak. | 4 h |
+
+**Code map (optional).** `graphify` builds a local knowledge graph of the code (`graphify update .`, code-only, no network, output in the gitignored `graphify-out/`) so questions such as `graphify query "how does a batch report reach the baseline"` return a small subgraph instead of file dumps. `CLAUDE.md` tells Claude Code to use it; `.graphifyignore` keeps data and results out.
 
 CI (`.github/workflows/ci.yml`) runs `npm test` on Windows, macOS and Linux with Node 22 and 24, and `npm run test:e2e` on Windows and Linux.
 
