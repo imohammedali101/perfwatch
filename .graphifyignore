@@ -1,0 +1,9 @@
+node_modules/
+data/
+campaign-results/
+soak-results/
+test-results/
+*.db
+perfwatch-bundle*.json
+2026-*.txt
+.claude/
