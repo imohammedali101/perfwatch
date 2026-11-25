@@ -102,7 +102,7 @@ const ratingPill = (r) => (r ? `<span class="pill ${RATING[r][1]}">${RATING[r][0
 const VERDICT_TONE = { ok: 'ok', warn: 'warn', bad: 'bad', muted: '' };
 
 // ---------- markdown (reports) ----------
-const CELL_PILLS = { Good: 'ok', 'Needs improvement': 'warn', Poor: 'bad', Unreliable: 'bad', 'Needs attention': 'warn', 'No data': '', Passed: 'ok', Failed: 'bad', OK: 'ok', 'Within noise': '', Better: 'ok', Worse: 'bad', 'Better (low confidence)': 'ok', 'Worse (low confidence)': 'warn', 'Better (conditions differ)': 'warn', 'Worse (conditions differ)': 'warn', 'Not comparable': 'warn',
+const CELL_PILLS = { Good: 'ok', 'Needs improvement': 'warn', Poor: 'bad', Unreliable: 'bad', 'Needs attention': 'warn', 'No data': '', Passed: 'ok', Failed: 'bad', OK: 'ok', 'Within noise': '', Better: 'ok', Worse: 'bad', 'Better (low confidence)': 'ok', 'Worse (low confidence)': 'warn', 'Better (conditions differ)': 'warn', 'Worse (conditions differ)': 'warn', 'Better (indicative)': 'warn', 'Worse (indicative)': 'warn', 'Not comparable': 'warn',
   done: 'ok', partial: 'warn', failed: 'bad', skipped: '', interrupted: 'bad', cancelled: '' };
 function md(src) {
   const inline = (s) => esc(s)

@@ -3,7 +3,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { all, get, parse, getSettings, DATA_DIR } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES, PROBLEM_STEPS } from './presets.js';
-import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange, groupKey } from './stats.js';
+import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange, assessAgainstHistory, hodgesLehmann, headlineLead, groupKey } from './stats.js';
 import { probeFlags } from './tools/probe.js';
 import { shortUrl as short, partsIn, pageIdentity } from './util.js';
 
@@ -55,6 +55,11 @@ export function assertReportSize(scope, runs) {
 /** How many runs a report of this scope reads, so the server can decide where to build it. A comparison reads several columns: never small. */
 export function reportRuns(scope, id, q = {}) {
   if (scope === 'compare') return Infinity;
+  if (scope === 'batch') { // the batch and the earlier batches it is judged against
+    const b = get('SELECT * FROM batches WHERE id = ?', id);
+    const ids = [id, ...(b ? previousBatches(b).map((x) => x.id) : [])];
+    return get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${ids.map(() => '?').join(',')})`, ...ids).n;
+  }
   const sub = scopeBatches(scope, id, q);
   return get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${sub.sql})`, ...sub.args).n;
 }
@@ -98,15 +103,26 @@ function phaseColumn(p) {
   return { label: p.name, kind: 'phase', id: p.id, data: collect('phase', p.id) };
 }
 
+// Twelve earlier batches: five consecutive 15-minute batches span only about an hour and cannot see the daily cycle, so
+// the spread they show would be too narrow. More history costs one more query per batch, and widens the interval honestly.
+const HISTORY_MAX = 12;
+/** The finished batches before this one that it is judged against (same plan, else same profile and kind), oldest first. */
+function previousBatches(b) {
+  const rows = b.plan_id
+    ? all(`SELECT * FROM batches WHERE plan_id = ? AND id < ? AND status IN ('done', 'partial') ORDER BY id DESC LIMIT ?`, b.plan_id, b.id, HISTORY_MAX)
+    : all(`SELECT * FROM batches WHERE profile_id = ? AND kind = ? AND id < ? AND status IN ('done', 'partial') ORDER BY id DESC LIMIT ?`, b.profile_id, b.kind, b.id, HISTORY_MAX);
+  return rows.reverse();
+}
+
 /** Columns for the comparison section of a batch, phase or overall report. */
 function comparisonColumns(data, tz) {
   if (data.scope === 'batch') {
     const b = data.batches[0];
-    const prev = b.plan_id
-      ? all(`SELECT * FROM batches WHERE plan_id = ? AND id < ? AND status IN ('done', 'partial') ORDER BY id DESC LIMIT 5`, b.plan_id, b.id)
-      : all(`SELECT * FROM batches WHERE profile_id = ? AND kind = ? AND id < ? AND status IN ('done', 'partial') ORDER BY id DESC LIMIT 5`, b.profile_id, b.kind, b.id);
+    const prev = previousBatches(b);
     if (!prev.length) return null;
-    return { title: `This batch and the ${prev.length} previous batch${prev.length === 1 ? '' : 'es'} of the same plan`, columns: [...prev.reverse().map((x) => batchColumn(x, tz)), { label: `#${b.id} (this)`, kind: 'batch', id: b.id, data }] };
+    const at = (x) => fmtDate(x.started_at || x.created_at, tz);
+    const span = prev.length >= 3 ? ` (${at(prev[0])} to ${at(prev[prev.length - 1])})` : '';
+    return { title: `This batch and the ${prev.length} previous batch${prev.length === 1 ? '' : 'es'} of the same plan${span}`, columns: [...prev.map((x) => batchColumn(x, tz)), { label: `#${b.id} (this)`, kind: 'batch', id: b.id, data }] };
   }
   if (data.scope === 'phase' || data.scope === 'overall') {
     const phases = all('SELECT * FROM phases ORDER BY id').slice(-MAX_COLUMNS);
@@ -200,27 +216,53 @@ export function compareColumns(columns, s) {
   });
   const tests = [];
   const groupMaps = columns.map((c) => new Map(c.groups.map((g) => [g.key, g])));
+  // Batches side by side: the last is judged against the earlier ones when there are at least 3 that were measured alike
+  // (assessAgainstHistory); otherwise two single batches are compared, which is only an indication.
+  const allBatch = columns.length >= 2 && columns.every((c) => c.kind === 'batch');
   for (const key of keys) {
     const cells = groupMaps.map((gm) => gm.get(key) || null);
     const present = cells.map((g, i) => (g ? i : -1)).filter((i) => i >= 0);
     if (present.length < 2) continue;
     const first = present[0], last = present[present.length - 1];
     const g0 = cells[last];
-    const info = comparability(configSig(columns[first], key), configSig(columns[last], key)); // the pair that is actually assessed
+    const sigLast = configSig(columns[last], key);
+    let ref = null, base = first; // base: the single column an indication is taken against
+    if (allBatch) {
+      const earlier = present.filter((i) => i < last).map((i) => ({ i, c: comparability(configSig(columns[i], key), sigLast) }));
+      base = earlier.find((x) => x.c.level !== 'not-comparable')?.i ?? first; // an old batch measured differently must not hide a comparable one
+      const alike = earlier.filter((x) => x.c.level === 'comparable'), usable = earlier.filter((x) => x.c.level !== 'not-comparable');
+      const pool = alike.length >= 3 ? alike : usable; // prefer like with like; else use what is not outright incomparable, and say so
+      if (pool.length >= 3) {
+        const used = new Set(pool.map((x) => x.i));
+        ref = { idx: pool.map((x) => x.i), level: alike.length >= 3 ? 'comparable' : 'qualified', reasons: [...new Set(pool.flatMap((x) => x.c.reasons))],
+          left: earlier.length - pool.length, leftWhy: [...new Set(earlier.filter((x) => !used.has(x.i)).flatMap((x) => x.c.reasons))] };
+      }
+    }
+    const info = ref ? { level: ref.level, reasons: ref.reasons } : comparability(configSig(columns[base], key), sigLast); // what is actually assessed
     const rows = [];
     for (const id of CMP_METRICS) {
       const vals = cells.map((g) => g?.metrics[id]?.median ?? null);
-      if (vals[first] == null || vals[last] == null) continue;
+      if (vals[base] == null || vals[last] == null) continue;
       const kind = columns[first].kind === 'phase' && columns[last].kind === 'phase' ? 'phase' : 'batch';
-      const r = assessChange(METRICS[id], columnSamples(columns[first], key, id), columnSamples(columns[last], key, id), MIN_SAMPLES[kind]);
+      let r = null;
+      if (ref) { // a median of fewer than 3 runs is a different statistic: such batches do not count towards the spread
+        const prev = ref.idx.map((i) => { const xs = columnSamples(columns[i], key, id); return xs.length >= 3 ? median(xs) : null; }).filter((x) => x != null);
+        r = assessAgainstHistory(METRICS[id], prev, columnSamples(columns[last], key, id));
+      }
+      const calibrated = r != null;
+      r ??= assessChange(METRICS[id], columnSamples(columns[base], key, id), columnSamples(columns[last], key, id), MIN_SAMPLES[kind]);
       if (!r) continue;
+      const directional = r.assessment === 'Better' || r.assessment === 'Worse';
       const assessment = info.level === 'not-comparable' ? 'Not comparable'
-        : info.level === 'qualified' && (r.assessment === 'Better' || r.assessment === 'Worse') ? `${r.assessment} (conditions differ)` : r.assessment;
+        : directional && info.level === 'qualified' ? `${r.assessment} (conditions differ)`
+        : directional && allBatch && !calibrated ? `${r.assessment} (indicative)` : r.assessment;
       const confident = info.level === 'not-comparable' ? false : r.confident;
       const known = vals.filter((x) => x != null);
       const best = METRICS[id].higherBetter ? Math.max(...known) : Math.min(...known);
+      // One median per batch is independent evidence, so phases get an interval for the size of the change; pooled runs of single batches do not.
+      const ci = kind === 'phase' ? hodgesLehmann(columnSamples(columns[first], key, id), columnSamples(columns[last], key, id)) : null;
       rows.push({ id, metric: METRICS[id].label, values: vals, ns: cells.map((g) => g?.metrics[id]?.n ?? 0), diff: r.diff, change: r.changePct, p: r.p, best, threshold: r.threshold, detectable: r.detectable,
-        assessment, confident });
+        assessment, confident, interval: r.interval ?? null, k: r.k ?? null, batchesNeeded: r.batchesNeeded ?? null, ci });
     }
     const warnings = [];
     const sigs = present.map((i) => configSig(columns[i], key));
@@ -229,40 +271,61 @@ export function compareColumns(columns, s) {
     if (differs('chrome')) warnings.push('Chrome major version differs between columns');
     if (differs('emulation')) warnings.push('Device emulation or network throttling values differ between columns');
     if (differs('cfgs')) warnings.push('Runs per test or throttling method differs between columns');
-    tests.push({ key, label: testLabel(g0), rows, warnings, comparability: info, missing: columns.length - present.length });
+    tests.push({ key, label: testLabel(g0), rows, warnings, comparability: info, missing: columns.length - present.length, reference: ref ? { k: ref.idx.length, left: ref.left, leftWhy: ref.leftWhy } : null });
   }
-  return { columns: columns.map((c) => ({ label: c.label, kind: c.kind, id: c.id })), glance, commonTests: common.size, testsAnywhere: allLh.size, tests };
+  const isIndicative = (r) => r.assessment.endsWith('(indicative)');
+  return { method: COMPARISON_METHOD, columns: columns.map((c) => ({ label: c.label, kind: c.kind, id: c.id })), glance, commonTests: common.size, testsAnywhere: allLh.size, tests,
+    calibrated: tests.some((t) => t.reference), indicative: tests.some((t) => t.rows.some(isIndicative)) };
 }
 
+/** Version of the rules that turn two columns into a verdict, stored in every report so an old report can be told from a regenerated one. */
+export const COMPARISON_METHOD = 'history-interval-v1';
+
+const fmtDelta = (id, d) => {
+  const sign = d > 0 ? '+' : d < 0 ? '−' : '';
+  return id === 'score' ? `${sign}${Math.round(Math.abs(d))} pts` : `${sign}${fmt(id, Math.abs(d))}`;
+};
 const fmtChange = (r) => {
-  const sign = r.diff > 0 ? '+' : r.diff < 0 ? '−' : '';
-  const abs = r.id === 'score' ? `${sign}${Math.round(Math.abs(r.diff))} pts` : `${sign}${fmt(r.id, Math.abs(r.diff))}`;
+  const abs = fmtDelta(r.id, r.diff);
   return r.change == null ? abs : `${abs} (${r.change > 0 ? '+' : ''}${r.change.toFixed(1)}%)`;
 };
+const fmtRange = (r) => (r.interval ? `${fmt(r.id, Math.max(0, r.interval[0]))} to ${fmt(r.id, r.id === 'score' ? Math.min(100, r.interval[1]) : r.interval[1])}` : '–');
 
 function compareMarkdown(cmp, h = '###') {
   const out = [];
-  const labels = cmp.columns.map((c) => c.label);
+  const from = cmp.calibrated ? Math.max(0, cmp.columns.length - 7) : 0; // with a long history only the latest batches are shown; the range uses all of them
+  const labels = cmp.columns.map((c) => c.label).slice(from);
   out.push(`${h} At a glance\n`);
-  out.push(`Median across the ${cmp.commonTests} Lighthouse test${cmp.commonTests === 1 ? '' : 's'} present in every column, so each column summarises the same pages.${cmp.testsAnywhere > cmp.commonTests ? ` ${cmp.testsAnywhere - cmp.commonTests} test${cmp.testsAnywhere - cmp.commonTests === 1 ? ' is' : 's are'} excluded because ${cmp.testsAnywhere - cmp.commonTests === 1 ? 'it is' : 'they are'} not in every column; see "Test by test".` : ''}\n`);
+  out.push(`Median across the ${cmp.commonTests} Lighthouse test${cmp.commonTests === 1 ? '' : 's'} present in every column, so each column summarises the same pages.${cmp.testsAnywhere > cmp.commonTests ? ` ${cmp.testsAnywhere - cmp.commonTests} test${cmp.testsAnywhere - cmp.commonTests === 1 ? ' is' : 's are'} excluded because ${cmp.testsAnywhere - cmp.commonTests === 1 ? 'it is' : 'they are'} not in every column; see "Test by test".` : ''}${from ? ` The latest ${labels.length} of ${cmp.columns.length} columns are shown.` : ''}\n`);
   out.push(table(['Column', 'Batches', 'Common tests', 'Runs', 'Score', 'LCP', 'TBT', 'CLS', 'Verdict'],
-    cmp.glance.map((g) => [g.label, String(g.batches), `${g.tests} of ${g.testsTotal}`, String(g.runs), fmt('score', g.score), fmt('lcp', g.lcp), fmt('tbt', g.tbt), fmt('cls', g.cls), g.tests ? g.verdict : '–'])));
+    cmp.glance.slice(from).map((g) => [g.label, String(g.batches), `${g.tests} of ${g.testsTotal}`, String(g.runs), fmt('score', g.score), fmt('lcp', g.lcp), fmt('tbt', g.tbt), fmt('cls', g.cls), g.tests ? g.verdict : '–'])));
   if (!cmp.tests.length) { out.push('_No test appears in two or more columns, so there is nothing to compare test by test._\n'); return out; }
   out.push(`${h} Test by test\n`);
-  out.push(`Medians per column; the best value in each row is in bold. The change compares the first and last column that have data. It is only called better or worse when it is bigger than the metric's minimum meaningful change (for example ${fmt('tbt', METRICS.tbt.mde)} for TBT, ${fmt('lcp', METRICS.lcp.mde)} for LCP, ${METRICS.cls.mde} for CLS) or 5%, whichever is larger, and the two sets of runs differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch. With fewer than 5 runs (or 4 batches per phase) a change is marked low confidence.\n`);
+  const floor = `bigger than the metric's minimum meaningful change (for example ${fmt('tbt', METRICS.tbt.mde)} for TBT, ${fmt('lcp', METRICS.lcp.mde)} for LCP, ${METRICS.cls.mde} for CLS) or 5%, whichever is larger`;
+  const how = cmp.calibrated
+    ? `The last column is judged against the earlier batches of the same plan: it is only called better or worse when it falls outside the range those batches vary in themselves (the "Expected range", a 95% prediction interval from their medians) and the change is ${floor}.${cmp.indicative ? ' A row marked (indicative) had fewer than 3 comparable earlier batches: one batch is compared with one, the batch-to-batch variation is unknown, and the result can be a coincidence.' : ''}`
+    : `The change compares the first and last column that have data. It is only called better or worse when it is ${floor}, and the two sets of runs differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch, with a 95% interval for the size of the change. With fewer than 5 runs (or 4 batches per phase) a change is marked low confidence.${cmp.indicative ? ' Runs inside one batch share conditions, so a verdict between two single batches is marked (indicative): with 3 or more comparable earlier batches the batch report gives a calibrated verdict.' : ''}`;
+  out.push(`Medians per column; the best value in each row is in bold. ${how}\n`);
   for (const t of cmp.tests) {
     out.push(`${h}# ${t.label}\n`);
-    out.push(table(['Metric', ...labels, 'Change', 'Assessment'], t.rows.map((r) => [
-      r.metric, ...r.values.map((v) => (v == null ? '–' : v === r.best ? `**${fmt(r.id, v)}**` : fmt(r.id, v))),
-      fmtChange(r), r.assessment])));
-    // Where the run-to-run spread is larger than the metric's minimum change, say how big a change
-    // these runs could actually show, so "Within noise" is not read as "no change".
+    out.push(table(['Metric', ...labels, ...(cmp.calibrated ? ['Expected range'] : []), 'Change', 'Assessment'], t.rows.map((r) => {
+      const shown = r.values.slice(from), known = shown.filter((x) => x != null), best = METRICS[r.id].higherBetter ? Math.max(...known) : Math.min(...known);
+      return [r.metric, ...shown.map((v) => (v == null ? '–' : v === best ? `**${fmt(r.id, v)}**` : fmt(r.id, v))), ...(cmp.calibrated ? [fmtRange(r)] : []),
+        `${fmtChange(r)}${r.ci ? `; ${Math.round(r.ci.level * 100)}% CI ${fmtDelta(r.id, r.ci.low)} to ${fmtDelta(r.id, r.ci.high)}` : ''}`, r.assessment];
+    })));
+    // Where the spread is larger than the metric's minimum change, say how big a change could actually be shown,
+    // so "Within noise" is not read as "no change".
     const blind = t.rows.filter((r) => r.assessment === 'Within noise' && r.detectable != null && r.detectable > r.threshold * 1.1 && Math.abs(r.diff) < r.detectable);
     const info = t.comparability, why = info.reasons.join('; ');
     const settingWarnings = info.level === 'comparable' ? t.warnings : t.warnings.filter((w) => /^Runs per test/.test(w)); // the rest is said by the line below
+    const needed = (r) => (r.batchesNeeded ? `; a phase comparison of ${r.batchesNeeded > 50 ? 'more than 50' : `about ${r.batchesNeeded}`} batches per side would show ${fmt(r.id, r.threshold)}` : '');
+    const blindText = t.reference
+      ? `Batch to batch, ${blind.length === 1 ? 'this metric varies' : 'these metrics vary'} too much to call a change smaller than ${blind.map((r) => `${fmt(r.id, r.detectable)} for ${r.metric}${needed(r)}`).join(', ')}. A real change below that would still read "Within noise".`
+      : `These runs vary too much to show changes smaller than ${blind.map((r) => `${fmt(r.id, r.detectable)} for ${r.metric}`).join(', ')}. A real change below that would still read "Within noise"; more runs per test narrow it.`;
     const notes = [...(info.level === 'not-comparable' ? [`**Not comparable:** ${why}. No better or worse verdict is given for this test.`] : info.level === 'qualified' ? [`**Conditions differ:** ${why}. Treat the change as indicative, not as proof.`] : []),
-      ...settingWarnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${labels.length} columns (shown as –).`] : []),
-      ...(blind.length ? [`These runs vary too much to show changes smaller than ${blind.map((r) => `${fmt(r.id, r.detectable)} for ${r.metric}`).join(', ')}. A real change below that would still read "Within noise"; more runs per test narrow it.`] : [])];
+      ...(t.reference?.left ? [`${t.reference.left} earlier batch${t.reference.left === 1 ? ' was' : 'es were'} left out of the reference: ${t.reference.leftWhy.join('; ')}.`] : []),
+      ...settingWarnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${cmp.columns.length} columns (shown as –).`] : []),
+      ...(blind.length ? [blindText] : [])];
     if (notes.length) out.push(notes.map((n) => `- ${n}`).join('\n') + '\n');
   }
   return out;
@@ -295,9 +358,16 @@ export function buildCompareReport(q) {
   const worse = cmp.tests.filter((t) => lcpOf(t) === 'Worse').length;
   const unsure = cmp.tests.filter((t) => lcpOf(t)?.endsWith('(low confidence)')).length;
   const qualified = cmp.tests.filter((t) => lcpOf(t)?.endsWith('(conditions differ)')).length;
+  const indicative = cmp.tests.filter((t) => lcpOf(t)?.endsWith('(indicative)')).length;
   const incomparable = cmp.tests.filter((t) => t.comparability.level === 'not-comparable').length;
+  // One test moving is a coincidence about once in twenty, so the headline needs a lead that grows with the number of tests (see headlineLead).
+  const lead = headlineLead(cmp.tests.length - incomparable);
+  const headline = worse - better >= lead ? { label: 'Got worse', tone: 'bad' } : better - worse >= lead ? { label: 'Got better', tone: 'ok' }
+    : indicative && !better && !worse ? { label: 'Indicative only', tone: 'muted' } : { label: 'Mostly unchanged', tone: 'muted' };
+  headline.reason = headline.label === 'Indicative only' ? `${indicative} test${indicative === 1 ? '' : 's'} moved between single batches, which cannot show whether the change is real; compare against at least 3 earlier batches or use phases.`
+    : worse || better ? `LCP got worse in ${worse} and better in ${better} of ${cmp.tests.length - incomparable} tests; the headline needs a lead of ${lead}.` : '';
   md.push([
-    `- ${cmp.tests.length} test${cmp.tests.length === 1 ? '' : 's'} can be compared across columns. From the first to the last column, LCP got better in ${better}, worse in ${worse}, and stayed within noise in ${cmp.tests.length - better - worse - unsure - qualified - incomparable}${unsure ? `; ${unsure} moved but with too few runs to be sure` : ''}.`,
+    `- ${cmp.tests.length} test${cmp.tests.length === 1 ? '' : 's'} can be compared across columns. From the first to the last column, LCP got better in ${better}, worse in ${worse}, and stayed within noise in ${cmp.tests.length - better - worse - unsure - qualified - indicative - incomparable}${unsure ? `; ${unsure} moved but with too few runs to be sure` : ''}${indicative ? `; ${indicative} moved between single batches (indicative only, not counted)` : ''}.`,
     ...(qualified || incomparable ? [`- ${[qualified && `${qualified} test${qualified === 1 ? '' : 's'} moved under different conditions (indicative only, not counted above)`, incomparable && `${incomparable} cannot be compared because the measurement itself differs`].filter(Boolean).join('; ')}.`] : []),
     ...moves.slice(0, 3).map(({ t, r }) => `- ${t.label}: LCP ${fmt('lcp', r.values.find((v) => v != null))} to ${fmt('lcp', [...r.values].reverse().find((v) => v != null))} (${fmtChange(r)}, ${r.assessment.toLowerCase()}).`),
     ...(cmp.tests.some((t) => t.warnings.length) ? ['- Some tests ran with different settings or versions in different columns; see the notes under those tests.'] : []),
@@ -319,9 +389,9 @@ export function buildCompareReport(q) {
     return [c.label, uniq((p) => [String(p.runs)]), uniq((p) => [p.method]), uniq((p) => p.devices.map(deviceLabel)), uniq((p) => p.networks.map(networkLabel)),
       [...new Set(c.data.measurements.map((m) => m.env?.lighthouseVersion).filter(Boolean))].join(', ') || '–'];
   })));
-  const json = { reportId, scope: 'compare', generatedAt, timezone: tz, comparison: cmp };
+  const json = { reportId, scope: 'compare', method: COMPARISON_METHOD, generatedAt, timezone: tz, comparison: cmp };
   const measurements = columns.flatMap((c) => c.data.measurements);
-  return { markdown: md.join('\n'), json, reportId, measurements, verdict: worse > better ? { label: 'Got worse', tone: 'bad', reason: '' } : better > worse ? { label: 'Got better', tone: 'ok', reason: '' } : { label: 'Mostly unchanged', tone: 'muted', reason: '' } };
+  return { markdown: md.join('\n'), json, reportId, measurements, verdict: headline };
 }
 
 // Capacity is the highest throughput actually sustained; k6 stops later than the true limit because
@@ -407,7 +477,7 @@ export function buildReport(scope, id, q = {}) {
   }
   if (comp?.tests.length) {
     const moves = comp.tests.map((t) => ({ t, r: t.rows.find((r) => r.id === 'lcp') })).filter((x) => x.r && !['Within noise', 'Not comparable'].includes(x.r.assessment)).sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
-    const span = `${comp.columns[0].label} to ${comp.columns[comp.columns.length - 1].label}`;
+    const span = comp.calibrated ? `the earlier batches (${comp.columns.length - 1} in the reference)` : `${comp.columns[0].label} to ${comp.columns[comp.columns.length - 1].label}`;
     if (moves[0]) findings.push(`Biggest LCP change from ${span}: ${fmtChange(moves[0].r)} on ${moves[0].t.label} (${moves[0].r.assessment.toLowerCase()}).`);
     else findings.push(`No LCP change beyond normal run-to-run noise from ${span}.`);
   }
@@ -603,7 +673,7 @@ export function buildReport(scope, id, q = {}) {
   if (data.measurements.length > 400) md.push(`_Showing the first 400 runs. The JSON and CSV exports contain all ${data.measurements.length}._\n`);
 
   const json = {
-    reportId, scope, id, generatedAt, timezone: tz, title: data.title, verdict: v,
+    reportId, scope, id, method: COMPARISON_METHOD, generatedAt, timezone: tz, title: data.title, verdict: v,
     groups, field, loads: loads.map((l) => ({ batchId: l.batch_id, at: l.created_at, ...l.metrics })),
     comparison: comp,
     batches: data.batches.map(({ id: bid, name, kind, trigger, status, config, env, error, created_at, started_at, finished_at }) => ({ id: bid, name, kind, trigger, status, config, env, error, created_at, started_at, finished_at })),

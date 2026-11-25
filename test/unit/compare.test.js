@@ -12,7 +12,7 @@ test('compare: TBT 29 → 77 ms is within noise, a zero-baseline TBT regression 
   const c2 = column('#2', [...runsOf([70, 77, 80, 75, 79], 'tbt', { batch: 2 }), ...runsOf([380, 400, 410, 420, 390], 'tbt', { batch: 2, url: 'https://z.test/' })]);
   const cmp = compareColumns([c1, c2], S);
   assert.equal(row(cmp, 'a.test', 'tbt').assessment, 'Within noise');
-  assert.equal(row(cmp, 'z.test', 'tbt').assessment, 'Worse');
+  assert.equal(row(cmp, 'z.test', 'tbt').assessment, 'Worse (indicative)'); // one batch against one: an indication, not a verdict
 });
 
 test('compare: "At a glance" only summarises tests present in every column', () => {
@@ -87,7 +87,7 @@ const lcpRow = (t) => t.rows.find((r) => r.id === 'lcp');
 
 test('comparable: measured alike, an ordinary verdict', () => {
   const t = pair();
-  assert.deepEqual([t.comparability.level, lcpRow(t).assessment], ['comparable', 'Worse']);
+  assert.deepEqual([t.comparability.level, lcpRow(t).assessment], ['comparable', 'Worse (indicative)']);
 });
 
 test('qualified: a different Chrome major keeps the direction but says the conditions differ', () => {

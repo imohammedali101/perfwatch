@@ -25,14 +25,14 @@ test('batch report compares with earlier batches of the same plan and flags the 
   assert.match(r.markdown, /## 4\. Comparison/);
   assert.match(r.markdown, /This batch and the 2 previous batches/);
   const lcp = r.json.comparison.tests[0].rows.find((x) => x.id === 'lcp');
-  assert.equal(lcp.assessment, 'Worse');
+  assert.equal(lcp.assessment, 'Worse (indicative)', 'only 2 earlier batches: no calibrated reference yet');
   assert.match(r.markdown, /Biggest LCP change .*\+0\.60 s \(\+30\.0%\)/);
 });
 
 test('compare report across chosen batches, phases and overall report', () => {
   const c = buildCompareReport({ batches: batches.join(',') });
   assert.match(c.markdown, /## 3\. Comparison/);
-  assert.equal(c.verdict.label, 'Got worse');
+  assert.equal(c.verdict.label, 'Indicative only', 'single batches cannot call a headline');
   assert.throws(() => buildCompareReport({ batches: String(batches[0]) }), /at least two/);
   const p1 = Number(run("INSERT INTO phases(name, created_at) VALUES ('before', ?)", now()).lastInsertRowid);
   const p2 = Number(run("INSERT INTO phases(name, created_at) VALUES ('after', ?)", now()).lastInsertRowid);
@@ -74,7 +74,7 @@ test('bundle export → import round trip keeps every run', () => {
 
 test('a comparison under different conditions is flagged in the report and does not count towards the headline', () => {
   const a = seedBatch([2000, 2010, 1990, 2005, 1995]), b = seedBatch([2600, 2610, 2590, 2605, 2595]);
-  assert.equal(buildCompareReport({ batches: `${a},${b}` }).verdict.label, 'Got worse', 'alike: an ordinary verdict');
+  assert.equal(buildCompareReport({ batches: `${a},${b}` }).verdict.label, 'Indicative only', 'alike, but two single batches: an indication');
   run("UPDATE measurements SET env = json_set(env, '$.chromeVersion', '150.0.0.0') WHERE batch_id = ?", b);
   const q = buildCompareReport({ batches: `${a},${b}` });
   assert.equal(q.json.comparison.tests[0].comparability.level, 'qualified');

@@ -128,6 +128,70 @@ export function varianceComponents(groups) {
   return { within: msw, between, icc: between + msw > 0 ? between / (between + msw) : 0, k, n };
 }
 
+// 97.5th percentile of Student's t for 1..30 degrees of freedom; beyond that, close to the normal 1.96.
+const T975 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.16, 2.145, 2.131, 2.12, 2.11, 2.101, 2.093, 2.086, 2.08, 2.074, 2.069, 2.064, 2.06, 2.056, 2.052, 2.048, 2.045, 2.042];
+export const t975 = (df) => (df <= T975.length ? T975[df - 1] : 1.96 + 2.4 / df);
+
+/**
+ * A batch against the medians of earlier batches of the same plan: the batch-to-batch variation is measured, not assumed away.
+ * The reference is a 95% prediction interval, mean ± t × s × √(1 + 1/k), never narrower than the metric's minimum meaningful
+ * change (or 5%). Runs inside one batch share conditions, so pooling them against another batch overstates the evidence; the
+ * simulation (scripts/simulate-stats.js) keeps this rule at 4–6% false alarms at every ICC where pooling reaches 55%.
+ * `prevMedians` is one median per earlier batch; null with fewer than 3 (the interval needs a spread). A zero spread
+ * (a deterministic page) leaves only the minimum change to decide.
+ */
+export function assessAgainstHistory(def, prevMedians, samples, minSamples = 3) {
+  const prev = prevMedians.filter(Number.isFinite), k = prev.length;
+  const runs = samples.filter(Number.isFinite), now = median(runs);
+  if (k < 3 || now == null) return null;
+  const center = prev.reduce((a, b) => a + b, 0) / k;
+  const sd = Math.sqrt(prev.reduce((a, b) => a + (b - center) ** 2, 0) / (k - 1));
+  const half = t975(k - 1) * sd * Math.sqrt(1 + 1 / k);
+  const threshold = Math.max(def.mde ?? 0, 0.05 * Math.abs(center));
+  const band = Math.max(threshold, half), diff = now - center;
+  // Batches per side that a phase comparison would need to show `threshold` (80% power, 5% level): 2 × 2.8² × s² / threshold².
+  const batchesNeeded = k >= 4 && sd > 0 ? Math.max(4, Math.ceil((2 * 2.8 ** 2 * sd ** 2) / threshold ** 2)) : null;
+  const base = { a: center, b: now, diff, changePct: center === 0 ? null : (diff / Math.abs(center)) * 100, threshold, detectable: band, p: null, confident: false, interval: [center - band, center + band], k, batchesNeeded };
+  if (Math.abs(diff) <= band) return { ...base, assessment: 'Within noise', confident: true };
+  const dir = (def.higherBetter ? diff > 0 : diff < 0) ? 'Better' : 'Worse';
+  if (runs.length < minSamples) return { ...base, assessment: `${dir} (low confidence)` };
+  return { ...base, assessment: dir, confident: true };
+}
+
+/**
+ * How many more tests must get worse than better before a report's headline says so. One test moving is a coincidence
+ * about once in twenty (the per-test false-alarm rate), ten tests make it likely that one of them moves, so the lead grows
+ * with the number of tests: at least 2 and at least 20% of them, but never more than the tests there are.
+ */
+export const headlineLead = (tests) => Math.min(tests, Math.max(2, Math.ceil(0.2 * tests)));
+
+/**
+ * Hodges–Lehmann shift between two sets of independent values (here: one median per batch) with a distribution-free
+ * confidence interval from the exact Mann–Whitney distribution: the k-th smallest and k-th largest of all pairwise
+ * differences. Exact levels are discrete (4 against 4 reaches 97.1%), so the interval reports the level it actually has,
+ * and is null when even the widest interval cannot reach `level`. Above 30 per side the normal approximation is used.
+ */
+export function hodgesLehmann(xs, ys, level = 0.95) {
+  const a = xs.filter(Number.isFinite), b = ys.filter(Number.isFinite), n1 = a.length, n2 = b.length;
+  if (n1 < 2 || n2 < 2) return null;
+  const d = [];
+  for (const x of a) for (const y of b) d.push(y - x);
+  d.sort((p, q) => p - q);
+  const N = d.length;
+  let k = -1, coverage = level;
+  if (n1 <= 30 && n2 <= 30) {
+    const counts = exactCounts(n1, n2), total = counts.reduce((s, c) => s + c, 0);
+    let cum = 0;
+    for (let u = 0; u < counts.length; u++) {
+      cum += counts[u];
+      if (1 - (2 * cum) / total < level) break;
+      k = u; coverage = 1 - (2 * cum) / total;
+    }
+  } else k = Math.floor(N / 2 - 1.96 * Math.sqrt((n1 * n2 * (n1 + n2 + 1)) / 12) - 0.5);
+  if (k < 0 || k >= N / 2) return null;
+  return { shift: quantile(d, 0.5), low: d[k], high: d[N - 1 - k], level: coverage };
+}
+
 export function assessChange(def, aSamples, bSamples, minSamples = 5) {
   const a = median(aSamples), b = median(bSamples);
   if (a == null || b == null) return null;

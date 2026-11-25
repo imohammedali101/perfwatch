@@ -41,3 +41,23 @@ test('the full report renders all four sections', () => {
   const text = render(runAll({ trials: 20, seed: 2 }));
   for (const h of ['## Two single batches', '## Two phases', '## This batch against the medians', '## Headline over 10 tests']) assert.ok(text.includes(h), h);
 });
+
+import { headline } from '../../scripts/simulate-stats.js';
+
+test('the production history rule: false alarms stay near 5% at every ICC, and a quiet metric is always caught at 2x', () => {
+  for (const icc of [0, 0.5, 0.8]) {
+    const h = againstHistory({ profile: PROFILES['lcp-like'], icc, runs: 5, history: 8, multiple: 0, trials: TRIALS, seed: 20 + icc * 10 });
+    assert.ok(h.any <= 0.10, `ICC ${icc}: ${h.any}`);
+  }
+  const quiet = againstHistory({ profile: PROFILES.tight, icc: 0.8, runs: 5, history: 5, multiple: 2, trials: TRIALS, seed: 31 });
+  assert.ok(quiet.worse >= 0.97, `${quiet.worse}`);
+});
+
+test('the headline over 10 tests: the history rule with a lead keeps false "worse" low even when load is shared across tests, where today\'s rule does not', () => {
+  const at = (icc, shared) => headline({ profile: PROFILES['lcp-like'], icc, runs: 5, tests: 10, shared, multiple: 0, trials: 300, seed: 40 });
+  const mid = at(0.5, 0.5);
+  assert.ok(mid.history.worse <= 0.10, `history ${mid.history.worse}`);
+  assert.ok(mid.current.worse >= 0.25, `current ${mid.current.worse}`);
+  const tight = headline({ profile: PROFILES.tight, icc: 0.5, runs: 5, tests: 10, shared: 0.5, multiple: 2, trials: 100, seed: 41 });
+  assert.ok(tight.history.worse >= 0.97, `${tight.history.worse}`);
+});

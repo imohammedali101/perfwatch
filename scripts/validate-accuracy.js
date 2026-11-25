@@ -128,8 +128,12 @@ for (const [name, byMetric] of Object.entries(variance)) for (const m of ['lcp',
 const full = evs[0];
 const falseAlarmFail = Object.entries(full.aa).filter(([, x]) => x.pairs && x.alarms / x.pairs > 0.05).map(([m]) => m);
 const missed = full.detection.filter((d) => d.primary && d.worse < d.n).map((d) => `${d.regression} (${d.metric}: ${d.worse}/${d.n})`);
+// A rate needs enough comparisons to mean anything: 3 pairs at 1 run per test (the smoke run) called LCP a 100% false alarm.
+const fewestPairs = Math.min(...Object.values(full.aa).map((x) => x.pairs));
+const conclusive = fewestPairs >= 20 && full.take >= 5;
 const pass = !falseAlarmFail.length && !missed.length;
-console.log(`\n${pass ? 'PASS' : 'FAIL'}: ${pass ? 'comparisons are trustworthy on this machine with the current mde values.' : 'too many false alarms or a missed regression; see the tables above.'}`);
+const outcome = !conclusive ? 'INCONCLUSIVE' : pass ? 'PASS' : 'FAIL';
+console.log(`\n${outcome}: ${!conclusive ? `only ${fewestPairs} comparisons per metric at ${full.take} run(s) per test; at least 20 comparisons and 5 runs are needed before a rate means anything.` : pass ? 'comparisons are trustworthy on this machine with the current mde values.' : 'too many false alarms or a missed regression; see the tables above.'}`);
 console.log('Suggested mde = 1.25 × the 95th percentile of batch-to-batch median differences on unchanged pages.');
 console.log('Caution: these pages are tiny and local, so they vary far less than real sites. Only RAISE an mde from these\nsuggestions; lower one only after checking false alarms on your own pages (compare a few unchanged batches).');
 
@@ -137,10 +141,10 @@ if (JSON_OUT) {
   const bench = all("SELECT env FROM measurements WHERE tool = 'lighthouse' AND ok = 1 ORDER BY id").map((r) => JSON.parse(r.env || '{}').benchmarkIndex).filter(Number.isFinite);
   const failedAttempts = all("SELECT COUNT(*) AS n FROM measurements WHERE tool = 'lighthouse' AND ok = 0")[0].n;
   fs.writeFileSync(JSON_OUT, JSON.stringify({
-    verdict: pass ? 'PASS' : 'FAIL', fails: [...falseAlarmFail.map((m) => `false alarms above 5% for ${m}`), ...missed.map((x) => `known regression not always caught: ${x}`)],
+    verdict: outcome, fails: conclusive ? [...falseAlarmFail.map((m) => `false alarms above 5% for ${m}`), ...missed.map((x) => `known regression not always caught: ${x}`)] : [],
     batches: BATCHES, runs: RUNS, evaluations: evs, variance, raw, mde: Object.fromEntries(METRIC_IDS.map((m) => [m, METRICS[m].mde])),
     batchSec: { p50: med(batchSec), max: Math.max(...batchSec), first: batchSec[0], last: batchSec.at(-1) },
     failedAttempts, benchmarkIndex: bench.length ? { n: bench.length, median: med(bench), min: Math.min(...bench), max: Math.max(...bench) } : null,
   }, null, 2));
 }
-process.exit(pass ? 0 : 1);
+process.exit(outcome === 'FAIL' ? 1 : 0);

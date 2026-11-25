@@ -15,7 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assessChange, median } from '../src/stats.js';
+import { assessChange, assessAgainstHistory, headlineLead, median } from '../src/stats.js';
 import { METRICS } from '../src/presets.js';
 
 export function mulberry32(seed) {
@@ -70,26 +70,19 @@ export function phases({ profile, icc, runs, batches, multiple, trials, seed }) 
   return { worse: worse / trials, any: any / trials };
 }
 
-// 97.5th percentile of Student's t for 1..12 degrees of freedom (beyond that, close to the normal 1.96).
-const T975 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179];
-const t975 = (df) => (df <= T975.length ? T975[df - 1] : 1.96 + 2.4 / df);
-const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-const sd = (xs) => { const m = mean(xs); return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1)); };
-
 /**
- * A batch against the medians of the `history` batches before it. The reference is a prediction interval built from the
- * batches' own spread (center +/- t * s * sqrt(1 + 1/k)), so the batch-to-batch variation is measured instead of assumed
- * away, and it is never narrower than the metric's minimum change.
+ * A batch against the medians of the `history` batches before it: the production rule (assessAgainstHistory in src/stats.js),
+ * a prediction interval from the batches' own spread, so the batch-to-batch variation is measured instead of assumed away.
  */
 export function againstHistory({ profile, icc, runs, history, multiple, trials, seed }) {
   const rand = mulberry32(seed), norm = normalFrom(rand);
-  const batchMedian = (shift) => median(runsOf(profile, icc, newBatchEffect(profile, icc, norm), runs, rand, norm, shift));
+  const batch = (shift) => runsOf(profile, icc, newBatchEffect(profile, icc, norm), runs, rand, norm, shift);
   let worse = 0, any = 0;
   for (let t = 0; t < trials; t++) {
-    const prev = Array.from({ length: history }, () => batchMedian(0)), now = batchMedian(multiple * profile.def.mde);
-    const center = mean(prev), half = t975(history - 1) * sd(prev) * Math.sqrt(1 + 1 / history);
-    const diff = now - center;
-    if (Math.abs(diff) > Math.max(profile.def.mde, 0.05 * Math.abs(center), half)) { any++; if (diff > 0) worse++; }
+    const prev = Array.from({ length: history }, () => median(batch(0)));
+    const r = assessAgainstHistory(profile.def, prev, batch(multiple * profile.def.mde));
+    if (r.assessment === 'Worse') worse++;
+    if (isCall(r)) any++;
   }
   return { worse: worse / trials, any: any / trials };
 }
@@ -99,29 +92,36 @@ export function againstHistory({ profile, icc, runs, history, multiple, trials, 
  * variance, since one batch's machine load hits all its tests). 'current' is today's rule: tests whose LCP row is Worse
  * against tests that are Better, `worse > better`. 'counted' is the candidate: the label needs a meaningful lead.
  */
-export function headline({ profile, icc, runs, tests, shared, multiple, trials, seed }) {
+export function headline({ profile, icc, runs, tests, shared, multiple, trials, seed, history = 8 }) {
   const rand = mulberry32(seed), norm = normalFrom(rand);
-  const lead = Math.max(2, Math.ceil(0.2 * tests));
+  const lead = headlineLead(tests);
   const batchEffects = (commons) => Array.from({ length: tests }, () => Math.sqrt(shared) * commons + Math.sqrt(1 - shared) * norm());
   const label = (worse, better, rule) => (rule === 'current' ? (worse > better ? 'worse' : better > worse ? 'better' : 'same') : worse - better >= lead ? 'worse' : better - worse >= lead ? 'better' : 'same');
-  const out = { current: { worse: 0, wrong: 0 }, counted: { worse: 0, wrong: 0 } };
+  const out = { current: { worse: 0, wrong: 0 }, counted: { worse: 0, wrong: 0 }, history: { worse: 0, wrong: 0 } };
+  const runsFor = (effect, shift) => runsOf(profile, icc, effect * Math.sqrt(icc) * profile.sigma, runs, rand, norm, shift);
   for (let t = 0; t < trials; t++) {
     const ca = norm(), cb = norm(), ea = batchEffects(ca), eb = batchEffects(cb);
     let worse = 0, better = 0;
     for (let k = 0; k < tests; k++) {
-      const a = runsOf(profile, icc, ea[k] * Math.sqrt(icc) * profile.sigma, runs, rand, norm);
-      const b = runsOf(profile, icc, eb[k] * Math.sqrt(icc) * profile.sigma, runs, rand, norm, multiple * profile.def.mde);
+      const a = runsFor(ea[k]), b = runsFor(eb[k], multiple * profile.def.mde);
       const r = assessChange(profile.def, a, b, 5);
       if (r.assessment === 'Worse') worse++; else if (r.assessment === 'Better') better++;
     }
-    for (const rule of ['current', 'counted']) {
-      const l = label(worse, better, rule);
+    // The production rule: each test's batch against `history` earlier batches that share the same machine-wide load.
+    const past = Array.from({ length: history }, () => batchEffects(norm()));
+    let hWorse = 0, hBetter = 0;
+    for (let k = 0; k < tests; k++) {
+      const r = assessAgainstHistory(profile.def, past.map((p) => median(runsFor(p[k]))), runsFor(eb[k], multiple * profile.def.mde));
+      if (r.assessment === 'Worse') hWorse++; else if (r.assessment === 'Better') hBetter++;
+    }
+    for (const [rule, w, b] of [['current', worse, better], ['counted', worse, better], ['history', hWorse, hBetter]]) {
+      const l = label(w, b, rule);
       if (l === 'worse') out[rule].worse++;
       if (l === 'better') out[rule].wrong++;
     }
   }
   const share = (n) => n / trials;
-  return { current: { worse: share(out.current.worse), better: share(out.current.wrong) }, counted: { worse: share(out.counted.worse), better: share(out.counted.wrong) } };
+  return Object.fromEntries(Object.entries(out).map(([rule, x]) => [rule, { worse: share(x.worse), better: share(x.wrong) }]));
 }
 
 // ---------- the report ----------
@@ -141,7 +141,7 @@ export function runAll({ trials = 2000, seed = 1 } = {}) {
       for (const m of GRID.multiples) row[m] = phases({ profile, icc, runs: 5, batches, multiple: m, trials, seed: s++ });
       result.phase.push(row);
     }
-    for (const icc of GRID.icc) for (const history of [3, 5, 8]) {
+    for (const icc of GRID.icc) for (const history of [3, 5, 8, 12]) {
       const row = { profile: name, icc, history, runs: 5 };
       for (const m of GRID.multiples) row[m] = againstHistory({ profile, icc, runs: 5, history, multiple: m, trials, seed: s++ });
       result.history.push(row);
@@ -166,9 +166,9 @@ export function render(res) {
   out.push('', '## This batch against the medians of the previous batches (prediction interval, 5 runs per batch)', '', '| metric | ICC | previous batches | false alarm | power at 1x | power at 2x | power at 3x |', '|---|---|---|---|---|---|---|');
   for (const r of res.history) out.push(`| ${r.profile} | ${r.icc} | ${r.history} | ${pct(r[0].any)} | ${pct(r[1].worse)} | ${pct(r[2].worse)} | ${pct(r[3].worse)} |`);
   out.push('', '## Headline over 10 tests in the same two batches', '',
-    'No real change: how often the headline says "worse" (wrongly), by rule. Every test shifted by 2x: how often it says "worse" (rightly). `current` = worse tests outnumber better tests; `counted` = lead of at least max(2, 20% of tests).', '',
-    '| metric | ICC | shared load | current: false "worse" | counted: false "worse" | current: detects | counted: detects |', '|---|---|---|---|---|---|---|');
-  for (const r of res.headline) out.push(`| ${r.profile} | ${r.icc} | ${r.shared} | ${pct(r[0].current.worse)} | ${pct(r[0].counted.worse)} | ${pct(r[2].current.worse)} | ${pct(r[2].counted.worse)} |`);
+    'No real change: how often the headline says "worse" (wrongly), by rule. Every test shifted by 2x: how often it says "worse" (rightly). `current` = single batches pooled, worse tests outnumber better tests; `counted` = the same with a lead of at least max(2, 20% of tests); `history` = each test against 8 earlier batches (the report\'s rule), same lead.', '',
+    '| metric | ICC | shared load | current: false "worse" | counted: false "worse" | history: false "worse" | current: detects | history: detects |', '|---|---|---|---|---|---|---|---|');
+  for (const r of res.headline) out.push(`| ${r.profile} | ${r.icc} | ${r.shared} | ${pct(r[0].current.worse)} | ${pct(r[0].counted.worse)} | ${pct(r[0].history.worse)} | ${pct(r[2].current.worse)} | ${pct(r[2].history.worse)} |`);
   return out.join('\n');
 }
 
