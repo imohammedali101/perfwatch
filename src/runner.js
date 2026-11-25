@@ -86,7 +86,7 @@ export function stallSeconds(progress, tool, settings, nowMs = Date.now()) {
     lighthouse: (settings.lighthouseTimeoutSec || 150) + 60, // one attempt, with its own time limit
     k6: (progress.k6?.plannedSec || 0) + 360, // progress lines stop only after the planned duration + 5 min hard limit
     psi: 3 * 120 + 20 + 60, // three 120 s attempts plus retry waits
-    probe: 9 * 15 + 60, // up to 9 requests with a 15 s limit each
+    probe: 60 + 60, // the probe's own 60 s budget (src/tools/probe.js) plus a minute
     crux: 3 * 2 * 30 + 20 + 60,
     region: 600 + 120 + 120, // connect timeout + settle + reachability checks
     crawl: 30 * 60, // discovery reports once; big crawls take minutes
@@ -507,8 +507,10 @@ async function runLighthouseStep(id, st, plan, s, L, streak) {
 }
 
 function finishBatch(id, error = null) {
-  // Status reflects the measurements asked for; pre-flight and the network path check are supporting steps.
-  const st = all("SELECT status FROM steps WHERE batch_id = ? AND tool NOT IN ('preflight', 'probe')", id).map((r) => r.status);
+  // Status reflects the measurements asked for; pre-flight and the network path check are supporting steps. A PSI or CrUX
+  // step that was skipped (daily budget used, no API key) is a quota decision, not a failure: with the default budget a
+  // frequent plan would otherwise end almost every batch of the day as partial.
+  const st = all("SELECT status FROM steps WHERE batch_id = ? AND tool NOT IN ('preflight', 'probe') AND NOT (tool IN ('psi', 'crux') AND status = 'skipped')", id).map((r) => r.status);
   let status;
   if (ctx?.cancelled) status = 'cancelled';
   else if (error && !st.some((x) => x === 'done' || x === 'partial')) status = 'failed';

@@ -10,15 +10,19 @@ const UA = 'Mozilla/5.0 (compatible; PerfWatch-probe/1.0)';
 const MAX_REDIRECTS = 5;
 const ms = (a, b) => (a != null && b != null ? Math.round((b - a) * 10) / 10 : null);
 
-/** One request with a timing breakdown. Never throws; returns { error } on failure. */
-function timedRequest(url, timeoutMs) {
+/**
+ * One request with a timing breakdown. Never throws; returns { error } on failure.
+ * Two limits: `timeoutMs` is the idle limit (a dead socket is noticed quickly), `totalMs` is an absolute deadline for the
+ * whole request including the body. The idle limit alone is reset by every byte, so a server dripping bytes held it for ever.
+ */
+function timedRequest(url, timeoutMs, totalMs = timeoutMs) {
   return new Promise((resolve) => {
     let u;
     try { u = new URL(url); } catch { resolve({ error: 'Invalid URL' }); return; }
     const mod = u.protocol === 'https:' ? https : http;
     const t = { start: performance.now() };
-    let done = false;
-    const finish = (r) => { if (!done) { done = true; resolve(r); } };
+    let done = false, hard;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(hard); resolve(r); } };
     const req = mod.request(u, {
       method: 'GET', agent: false, rejectUnauthorized: false, // certificate problems are reported, not fatal
       headers: { 'user-agent': UA, accept: 'text/html,*/*', 'accept-encoding': 'br, gzip, deflate' },
@@ -47,6 +51,7 @@ function timedRequest(url, timeoutMs) {
       s.once('secureConnect', () => { t.secure = performance.now(); });
     });
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s`)));
+    hard = setTimeout(() => req.destroy(new Error(`Timed out after ${Math.round(totalMs / 1000)}s`)), totalMs);
     req.on('error', (e) => finish({ error: e.code ? `${e.code}: ${e.message}` : e.message }));
     req.end();
   });
@@ -58,8 +63,8 @@ function alpn(url, timeoutMs) {
     const u = new URL(url);
     if (u.protocol !== 'https:') { resolve(null); return; }
     const s = tls.connect({ host: u.hostname, port: Number(u.port) || 443, servername: u.hostname, ALPNProtocols: ['h2', 'http/1.1'], rejectUnauthorized: false });
-    const done = (v) => { s.destroy(); resolve(v); };
-    s.setTimeout(timeoutMs, () => done(null));
+    const hard = setTimeout(() => done(null), timeoutMs); // absolute: a handshake that drips must not hold the probe either
+    const done = (v) => { clearTimeout(hard); s.destroy(); resolve(v); };
     s.once('secureConnect', () => done(s.alpnProtocol || 'http/1.1'));
     s.once('error', () => done(null));
   });
@@ -85,11 +90,17 @@ function cacheBusted(url) {
   return u.href;
 }
 
-export async function probeUrl(url, { timeoutMs = 15000 } = {}) {
+/**
+ * @param timeoutMs idle limit per request; requestMs absolute limit per request; budgetMs absolute limit for the whole
+ * probe (redirects, repeat view, origin check and TLS check share it). Without a total limit one page could hold a batch.
+ */
+export async function probeUrl(url, { timeoutMs = 15000, requestMs = 20000, budgetMs = 60000 } = {}) {
   const hops = [];
+  const end = performance.now() + budgetMs, left = () => Math.max(0, end - performance.now());
+  const request = (u) => (left() < 300 ? Promise.resolve({ error: `Probe budget of ${Math.round(budgetMs / 1000)}s used up` }) : timedRequest(u, timeoutMs, Math.min(requestMs, left())));
   let cur = url, last = null;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const r = await timedRequest(cur, timeoutMs);
+    const r = await request(cur);
     if (r.error) return { url, ok: false, error: r.error, redirects: hops };
     last = r;
     if (r.status >= 300 && r.status < 400 && r.location) {
@@ -100,9 +111,9 @@ export async function probeUrl(url, { timeoutMs = 15000 } = {}) {
     break;
   }
   if (last.status >= 300 && last.status < 400) return { url, ok: false, error: `More than ${MAX_REDIRECTS} redirects`, redirects: hops };
-  const repeat = await timedRequest(cur, timeoutMs); // second view of the same page: the CDN should now hit
-  const origin = await timedRequest(cacheBusted(cur), timeoutMs);
-  const proto = await alpn(cur, timeoutMs);
+  const repeat = await request(cur); // second view of the same page: the CDN should now hit
+  const origin = await request(cacheBusted(cur));
+  const proto = left() < 300 ? null : await alpn(cur, Math.min(timeoutMs, left()));
   const h = last.headers;
   return {
     url, finalUrl: cur, ok: last.status < 400, status: last.status, error: last.status >= 400 ? `HTTP ${last.status}` : null,

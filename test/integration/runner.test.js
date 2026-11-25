@@ -309,3 +309,16 @@ test('a batch still marked running while the runner is idle (its close failed) i
   assert.deepEqual(steps(b, 'lighthouse').map((x) => x.status), ['interrupted', 'skipped']);
   assert.equal(healStuckBatches(), 0, 'nothing left to close');
 });
+
+test('a PSI or CrUX step skipped for budget or a missing key does not make the batch partial, and stays listed', async () => {
+  saveSettings({ psiDailyBudget: 0 });
+  const id = await runPlan({ urls: [u('fake=ok')], runs: 1, psi: { enabled: true, strategies: ['mobile'] }, crux: { enabled: true } });
+  assert.match(steps(id, 'psi')[0].reason, /Daily PSI budget/);
+  assert.match(steps(id, 'crux')[0].reason, /API key/);
+  assert.equal(steps(id, 'psi')[0].status, 'skipped');
+  assert.equal(batch(id).status, 'done', 'the audits all ran: the batch is complete');
+  // A skipped load test still counts: the batch did not do what its plan asked.
+  const k6 = Number(run("INSERT INTO k6_profiles(name, config, created_at, updated_at) VALUES ('k', ?, ?, ?)", JSON.stringify({ type: 'smoke', permission: true, journey: [{ url: site.origin }] }), now(), now()).lastInsertRowid);
+  const withLoad = await runPlan({ urls: [u('fake=ok')], runs: 1, psi: { enabled: true, strategies: ['mobile'] }, k6ProfileId: k6 });
+  assert.equal(batch(withLoad).status, 'partial');
+});

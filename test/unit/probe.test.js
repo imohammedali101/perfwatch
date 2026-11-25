@@ -2,6 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { probeUrl, probeFlags, cacheState, certDaysLeft } from '../../src/tools/probe.js';
+import http from 'node:http';
 import { startSite } from '../helpers/site.js';
 
 const fx = (f) => fs.readFileSync(new URL(`../fixtures/tls/${f}`, import.meta.url));
@@ -62,4 +63,34 @@ test('unreachable pages are reported, not thrown', async () => {
   assert.equal(p.ok, false);
   assert.match(p.error, /ECONNREFUSED/);
   assert.equal(probeFlags(p)[0].level, 'bad');
+});
+
+// A server that answers and then sends one byte every 100 ms for ever. The probe used an idle timeout only, which every
+// byte resets, so such a page held the whole batch (and the one-batch-at-a-time queue) until something killed it.
+test('a response that drips for ever is cut off by the request deadline, not held open', async () => {
+  const server = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); const iv = setInterval(() => res.write('x'), 100); res.on('close', () => clearInterval(iv)); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const t0 = Date.now();
+    const outcome = await Promise.race([
+      probeUrl(`http://127.0.0.1:${server.address().port}/`, { requestMs: 700, budgetMs: 2000 }),
+      new Promise((r) => setTimeout(() => r('HUNG'), 5000)),
+    ]);
+    assert.notEqual(outcome, 'HUNG', 'the probe was still waiting after 5 s');
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.error, /Timed out|budget/);
+    assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`);
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('the whole probe shares one budget: a page that answers slowly each time stops when the budget is spent', async () => {
+  const server = http.createServer((req, res) => { setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('ok'); }, 700); }); // 700 ms per request, 3 requests would take 2.1 s
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const t0 = Date.now();
+    const p = await probeUrl(`http://127.0.0.1:${server.address().port}/`, { requestMs: 5000, budgetMs: 1200 });
+    assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms against a 1.2 s budget`);
+    assert.equal(p.ok, true, 'the page itself loaded, so the probe reports it');
+    assert.equal(p.originTtfbMs, null, 'the origin check did not fit in the budget and is left out, not faked');
+  } finally { server.closeAllConnections(); server.close(); }
 });
