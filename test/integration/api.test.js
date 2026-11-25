@@ -197,8 +197,10 @@ test('status counts scheduled runs skipped in the last 24 h and keeps them out o
   db.exec('PRAGMA busy_timeout = 5000');
   const ins = db.prepare("INSERT INTO batches(plan_id, name, kind, trigger, slot_id, status, config, error, created_at, finished_at) VALUES (?, ?, 'audit', 'schedule', ?, ?, '{}', ?, ?, ?)");
   const t = (minAgo) => new Date(Date.now() - minAgo * 60000).toISOString();
-  for (let i = 0; i < 13; i++) ins.run(1, 'Busy plan', `skip-${i}`, 'skipped', 'Skipped: busy', t(i + 1), t(i + 1));
-  ins.run(2, 'Old plan', 'skip-old', 'skipped', 'Skipped: busy', t(26 * 60), t(26 * 60)); // outside the window
+  const busy = 'Skipped: batch #7 for this plan was still queued or running';
+  for (let i = 0; i < 13; i++) ins.run(1, 'Busy plan', `skip-${i}`, 'skipped', busy, t(i + 1), t(i + 1));
+  ins.run(2, 'Old plan', 'skip-old', 'skipped', busy, t(26 * 60), t(26 * 60)); // outside the window
+  for (let i = 0; i < 5; i++) ins.run(3, 'Gap plan', `gap-${i}`, 'skipped', 'Not run: PerfWatch was not running', t(i + 1), t(i + 1)); // missed, not busy: not in the busy count
   for (let i = 0; i < 2; i++) ins.run(1, 'Busy plan', `done-${i}`, 'done', null, t(30 + i), t(20 + i));
   db.close();
   const st = (await srv.api('GET', '/api/status')).json;

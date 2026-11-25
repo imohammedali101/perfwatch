@@ -1,4 +1,4 @@
-import { all, get, run, now, parse, log, getSettings } from './db.js';
+import { all, get, run, tx, now, parse, log, getSettings, getMeta } from './db.js';
 import { queuePlan, queueLoad, activeBatchFor } from './runner.js';
 import { partsIn } from './util.js';
 
@@ -75,17 +75,58 @@ export function enqueue(job, slotId, trigger) {
   if (id) log(id, 'info', `Queued by schedule (${slotId})`);
 }
 
-let lastTick = Date.now();
+/** Stores the slots between two moments that nothing ran, as skipped batches with the reason, so coverage is honest. */
+const MISSED_DAYS = 7; // the most that is looked back over, to bound the work after a very long gap
+export function recordMissed(fromMs, toMs, reason, { cap = 500 } = {}) {
+  let recorded = 0, dropped = 0;
+  if (toMs <= fromMs) return { recorded, dropped };
+  const startMin = Math.floor(Math.max(fromMs, toMs - MISSED_DAYS * 86400e3) / 60000) + 1, endMin = Math.floor(toMs / 60000);
+  for (const job of scheduledJobs()) {
+    const slots = new Map(); // wall-clock slot id -> when it fell; a repeated hour at a daylight-saving change is one slot
+    for (let m = startMin; m <= endMin; m++) { const slot = slotFor(job.slotKey, job.sched, m * 60000); if (slot && !slots.has(slot)) slots.set(slot, m * 60000); }
+    const list = [...slots];
+    dropped += Math.max(0, list.length - cap);
+    tx(() => {
+      for (const [slot, ms] of list.slice(-cap)) { // the most recent ones if there are more than the cap
+        if (get('SELECT 1 FROM batches WHERE slot_id = ?', slot)) continue; // e.g. the catch-up run
+        const at = new Date(ms).toISOString();
+        run(`INSERT OR IGNORE INTO batches(plan_id, profile_id, name, kind, trigger, slot_id, status, config, error, created_at, finished_at)
+          VALUES (?, ?, ?, ?, 'schedule', ?, 'skipped', '{}', ?, ?, ?)`, job.planId ?? null, job.profileId ?? null, job.name, job.kind, slot, `Not run: ${reason}`, at, at);
+        recorded++;
+      }
+    });
+  }
+  if (recorded || dropped) log(null, 'info', `Recorded ${recorded} scheduled run${recorded === 1 ? '' : 's'} that did not happen (${reason})${dropped ? `; ${dropped} older ones were not recorded` : ''}`);
+  return { recorded, dropped };
+}
 
-function tick() {
-  const nowMs = Date.now();
-  const from = Math.floor(lastTick / 60000) + 1;
+// The last moment PerfWatch was seen running, written at most once a minute: after a stop, a crash or a power cut it tells
+// the next start how long nothing was scheduled.
+let lastBeat = 0;
+export function beat(nowMs) {
+  if (nowMs - lastBeat < 60000) return;
+  lastBeat = nowMs;
+  run("INSERT INTO meta(key, value) VALUES ('scheduler_heartbeat', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(nowMs));
+}
+export function recordMissedSinceHeartbeat(nowMs) {
+  const last = Number(getMeta('scheduler_heartbeat'));
+  if (!Number.isFinite(last) || last <= 0 || nowMs - last < 120000) return null; // a restart within two minutes is not a gap
+  return recordMissed(last, nowMs, 'PerfWatch was not running');
+}
+
+export const clock = { last: Date.now() }; // when the last tick ran
+export function tick(nowMs = Date.now()) {
+  const prev = clock.last;
+  const from = Math.floor(prev / 60000) + 1;
   const to = Math.floor(nowMs / 60000);
-  lastTick = nowMs;
-  if (getSettings().paused) return;
+  clock.last = nowMs;
+  beat(nowMs);
+  if (getSettings().paused) { recordMissed(prev, nowMs, 'Scheduling was paused'); return; }
   const jobs = scheduledJobs();
-  // Look back at most 10 minutes, so a sleeping laptop does not trigger a burst of runs.
-  for (let m = Math.max(from, to - 9); m <= to; m++) {
+  // Look back at most 10 minutes, so a sleeping laptop does not trigger a burst of runs; older slots are recorded, not run.
+  const first = Math.max(from, to - 9);
+  if (first > from) recordMissed(prev, (first - 1) * 60000, 'The computer was asleep or PerfWatch was busy');
+  for (let m = first; m <= to; m++) {
     for (const job of jobs) {
       const slot = slotFor(job.slotKey, job.sched, m * 60000);
       if (slot) enqueue(job, slot, 'schedule');
@@ -112,7 +153,9 @@ function catchUp() {
 }
 
 export function startScheduler() {
-  lastTick = Date.now();
-  catchUp();
+  clock.last = Date.now();
+  catchUp();                                   // first, so its slot is not recorded as missed
+  recordMissedSinceHeartbeat(clock.last);
+  beat(clock.last);
   setInterval(tick, 15000);
 }

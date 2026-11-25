@@ -422,6 +422,10 @@ export function buildReport(scope, id, q = {}) {
   // 2. Data quality
   md.push('## 2. Data quality\n');
   const by = (st) => data.batches.filter((b) => st.includes(b.status)).length;
+  // Scheduled slots (not manual runs or imports): how many were planned and what became of them.
+  const slotted = data.batches.filter((b) => b.slot_id && !String(b.slot_id).startsWith('import:'));
+  const skippedWith = (prefix) => slotted.filter((b) => b.status === 'skipped' && String(b.error || '').startsWith(prefix)).length;
+  const slots = { planned: slotted.length, ran: slotted.filter((b) => b.status !== 'skipped').length, busy: skippedWith('Skipped: batch #'), missed: skippedWith('Not run:') };
   const configuredRuns = [...new Set(data.batches.map((b) => b.config?.plan?.runs).filter(Boolean))];
   const lhAll = data.measurements.filter((m) => m.tool === 'lighthouse' && !m.warmup);
   const chromes = [...new Set(lhAll.map((m) => m.env?.chromeVersion).filter(Boolean))];
@@ -429,6 +433,7 @@ export function buildReport(scope, id, q = {}) {
   const bench = lhAll.map((m) => m.env?.benchmarkIndex).filter((x) => typeof x === 'number').sort((a, b) => a - b);
   md.push(table(['Check', 'Result'], [
     ['Batches', `${data.batches.length} total: ${by(['done'])} complete, ${by(['partial'])} partial, ${by(['failed', 'interrupted'])} failed or interrupted, ${by(['cancelled'])} stopped, ${by(['skipped'])} skipped`],
+    ...(slots.planned ? [['Scheduled slots', `${slots.planned} planned: ${slots.ran} ran, ${slots.busy} skipped because a batch was still running, ${slots.missed} missed (PerfWatch was not running, paused or asleep)`]] : []),
     ['Runs per test (configured)', configuredRuns.length ? configuredRuns.join(', ') : '–'],
     ['Successful Lighthouse runs', `${lhAll.filter((m) => m.ok).length} of ${lhAll.length} attempts (warm-up runs excluded)`],
     ['Lighthouse version', lhVersions.join(', ') || '–'],

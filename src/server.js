@@ -189,14 +189,14 @@ function status() {
   const nextRuns = scheduledJobs().map((j) => ({ planId: j.planId, profileId: j.profileId, name: j.name, at: nextRun(j.slotKey, j.sched) })).filter((x) => x.at).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 5);
   // Slots skipped because the previous batch was still busy: shown on Overview, so a plan that cannot keep up is noticed.
   const since = new Date(Date.now() - 86400e3).toISOString();
-  const byName = all("SELECT name, COUNT(*) AS n FROM batches WHERE status = 'skipped' AND created_at >= ? GROUP BY plan_id, profile_id, name ORDER BY n DESC LIMIT 5", since);
+  const byName = all("SELECT name, COUNT(*) AS n FROM batches WHERE status = 'skipped' AND error LIKE 'Skipped: batch #%' AND created_at >= ? GROUP BY plan_id, profile_id, name ORDER BY n DESC LIMIT 5", since);
   return {
     now: now(), lighthouse: LH_VERSION, paused: settings.paused, timezone: settings.defaultTimezone, errors: errorStats(),
     runner: { busy: st.busy, stalledSec: running ? stallSeconds(progress, stepTool, settings) : 0 },
     current,
     queue: all("SELECT id, name, kind, trigger, created_at FROM batches WHERE status = 'queued' ORDER BY id"),
     nextRuns,
-    skipped: { total: get("SELECT COUNT(*) AS n FROM batches WHERE status = 'skipped' AND created_at >= ?", since).n, byName: byName.map((r) => ({ name: r.name, n: r.n })) },
+    skipped: { total: get("SELECT COUNT(*) AS n FROM batches WHERE status = 'skipped' AND error LIKE 'Skipped: batch #%' AND created_at >= ?", since).n, byName: byName.map((r) => ({ name: r.name, n: r.n })) },
     // Skipped slots are counted above, not listed here, so they cannot push the real batches off the page.
     recent: batchSummaries(all(`SELECT ${BATCH_COLS} FROM batches WHERE status NOT IN ('queued', 'running', 'skipped') ORDER BY id DESC LIMIT 12`)),
   };

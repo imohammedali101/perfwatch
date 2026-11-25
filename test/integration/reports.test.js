@@ -112,3 +112,16 @@ test('a report says when raw files are expired or unreadable, instead of silentl
   assert.match(ok, /Reduce unused JavaScript/);
   assert.doesNotMatch(ok, /removed after 90 days|could not be read/);
 });
+
+test('the data-quality table gives the scheduled slots: planned, ran, skipped for being busy, and missed', () => {
+  const phase = Number(run("INSERT INTO phases(name, created_at) VALUES ('Coverage', ?)", now()).lastInsertRowid);
+  const add = (slot, status, error = null) => {
+    const id = Number(run("INSERT INTO batches(plan_id, name, kind, trigger, slot_id, status, config, error, created_at, finished_at) VALUES (1, 'p', 'audit', ?, ?, ?, '{}', ?, ?, ?)", slot ? 'schedule' : 'manual', slot, status, error, now(), now()).lastInsertRowid);
+    run('INSERT INTO phase_batches VALUES (?, ?)', phase, id);
+  };
+  add('cov@1', 'done'); add('cov@2', 'done'); add('cov@3', 'partial');
+  add('cov@4', 'skipped', 'Skipped: batch #9 for this plan was still queued or running');
+  add('cov@5', 'skipped', 'Not run: PerfWatch was not running'); add('cov@6', 'skipped', 'Not run: Scheduling was paused');
+  add(null, 'done'); // a manual batch is not a slot
+  assert.match(buildReport('phase', phase).markdown, /\| Scheduled slots \| 6 planned: 3 ran, 1 skipped because a batch was still running, 2 missed \(PerfWatch was not running, paused or asleep\) \|/);
+});
