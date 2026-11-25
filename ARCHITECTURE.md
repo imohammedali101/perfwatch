@@ -1,332 +1,310 @@
 # PerfWatch architecture
 
-This document describes how PerfWatch is built: its parts, how data moves through them, and why the main decisions were made. For installation and use, see [README.md](README.md).
+How PerfWatch is built, how data moves through it, and which guarantees hold. For installation and use, see [README.md](README.md). Verified against the code at commit `ed08b06`.
 
-## 1. Overview
+## 1. Purpose and principles
 
-PerfWatch is a single Node.js process (Node 22.19 or newer) that serves a dashboard and a JSON API, runs scheduled measurements, and stores everything in one SQLite file. It measures sites from the outside and starts external programs (Chrome through Lighthouse, k6, an optional VPN command) as isolated child processes.
+PerfWatch is one Node.js process (22.19 or newer) with one SQLite file. It serves a dashboard and a JSON API, runs scheduled measurements of web sites from the outside, and turns the raw runs into statistically sound reports. It starts Chrome (through Lighthouse), k6 and an optional VPN command as separate programs.
 
-**Design principles**
-
-| Principle | What it means in the code |
+| Principle | In the code |
 |---|---|
-| Few moving parts | One process, built-in `node:sqlite`, no framework, no front-end build step. Two runtime dependencies: `lighthouse` and `chrome-launcher`. |
-| Raw data is the source of truth | Every run is stored as measured. Statistics, reports and comparisons are computed on demand and can be redone with different rules. |
-| One measurement at a time | A single batch runs at a time so tools cannot disturb each other's results. |
-| Failures are data | Failed, skipped and interrupted work is recorded with a reason and shown, never dropped. |
-| Bounded resources | Long histories are streamed, heavy analysis runs in a memory-capped worker, and unbounded things (logs, raw files, warnings) are capped or expire. |
-| Safe by default | Anything that makes the machine run a program is configured in a file, not through the browser. |
+| Few moving parts | Built-in `node:sqlite`, `node:http`, `node:test`; no framework, no front-end build. Two runtime dependencies: `lighthouse`, `chrome-launcher`. |
+| Raw data is the source of truth | Runs are stored as measured. Statistics, reports and comparisons are computed on demand and can be redone under new rules. |
+| One measurement at a time | A single batch runs at once, so tools cannot disturb each other's numbers. |
+| Failures are data | Failed, skipped and interrupted work is stored with a reason and shown. |
+| Bounded resources | Long histories are streamed, heavy analysis runs in a capped worker, logs and raw files expire. |
+| Safe by default | Anything that makes the machine run a program is set in a file, never through the browser. |
 
-## 2. System context
-
-```
-                       ┌──────────────────────── your computer ───────────────────────┐
-  Browser dashboard ──►│  PerfWatch (Node.js)                                         │
-  (HTTP, token)        │   ├─ HTTP server + JSON API + static dashboard               │
-                       │   ├─ Scheduler (15 s tick)        ┌── forked per audit ──┐   │
-                       │   ├─ Runner (one batch at a time)─┤ lh-child.js          │   │
-                       │   ├─ Results worker (thread)      │   └─ Chrome          │   │
-                       │   ├─ Maintenance (backup, retention)└────────────────────┘   │
-                       │   └─ SQLite (data/perfwatch.db) + data/artifacts/*.json.gz   │
-                       │            │            │              │                     │
-                       └────────────┼────────────┼──────────────┼─────────────────────┘
-                                    ▼            ▼              ▼
-                          Your site (audits,  Google PSI /   k6 process        VPN command
-                          probe, crawl, k6)   CrUX APIs      (REST address)    (optional)
-
-  GitHub Actions / any machine ── remote agent ── bundle.json ──► POST /api/import
-```
-
-## 3. Repository layout
+## 2. System map
 
 ```
-src/
-  server.js          HTTP server, routing, auth, API, results worker dispatch
-  instance-lock.js   one server per data folder (imported first)
-  db.js              SQLite connection, schema, migrations, settings, logging
-  runner.js          batch execution: steps, pre-flight, retries, recovery
-  scheduler.js       slot calculation, enqueueing, catch-up
-  plans.js           plan and schedule validation and estimates
-  presets.js         devices, networks, metric definitions, thresholds
-  stats.js           medians, Mann–Whitney, accumulators, trends, verdicts
-  results.js         Results page computation (pure, runs in a worker)
-  results-worker.js  worker thread entry point for the Results page (read-only connection)
-  report-task.js     one report request as data in, text out: the same code on the main thread and in the worker
-  report-worker.js   worker thread entry point for large reports
-  reports.js         batch, phase, overall and comparison reports; CSV; export bundle
-  maintenance.js     backup, retention, storage info, bundle import
-  cli.js             remote agent: run a plan, import bundles
-  util.js            timeouts, process killing, safe delete, URL checks
-  tools/
-    lighthouse.js    fork a child per audit, timeout, kill, cleanup
-    lh-child.js      runs one Lighthouse audit in its own process
-    lhr.js           extracts metrics, environment, issues and profile from a result
-    probe.js         network path probe (DNS, TLS, HTTP, CDN, origin)
-    google.js        PageSpeed Insights and CrUX clients with budget and cache
-    crawl.js         breadth-first page discovery
-    k6.js, k6-script.js   load test planning, running, summary parsing
-    region.js        VPN connect/disconnect and reachability checks
-    procs.js         tracking and cleaning up leftover Chrome and k6 processes
-public/              dashboard (plain HTML, CSS, JavaScript)
-scripts/             long-running validation: soak, accuracy, k6 capacity, faults, campaign
-test/                unit, integration, e2e and perf tests, fixtures and helpers
-.github/workflows/   CI and the remote agent
+                    ┌────────────────────────── your computer ──────────────────────────┐
+ Browser ──HTTP───► │ main thread: HTTP server · scheduler · runner · maintenance       │
+ (token)            │      │ only writer                                                │
+                    │      ▼                                                            │
+                    │  SQLite (WAL)  ◄── read-only ──  analysis worker (thread)         │
+                    │  data/artifacts/*.json.gz        Results page · large reports     │
+                    │      ▲ IPC                                                        │
+                    │  audit child (fork) ── Chrome        k6 process (REST address)    │
+                    └──────┬──────────────────────────────────┬──────────────────────────┘
+                           ▼                                  ▼
+              your site · Google PSI / CrUX · VPN command (optional)
+
+ GitHub Actions or any machine ── remote agent ── bundle.json ──► POST /api/import
 ```
 
-About 6,000 lines of source, excluding tests and scripts.
+**Process and thread model**
 
-## 4. Runtime components
+| Context | How many | Runs | Writes the database |
+|---|---|---|---|
+| Main thread | 1 | HTTP, timers (runner 2 s, scheduler 15 s, maintenance at 10 s and every 6 h), every SQL write | **Yes, the only writer** |
+| Audit child | 1 per audit | `lh-child.js` and its Chrome; ends with its audit | No (writes an artifact file, reports over IPC) |
+| k6 | 1, last in a batch | k6 with a REST address for graceful stop | No |
+| Analysis worker | 1 at a time | The Results page, or a report of 1,000 runs or more | No (read-only connection) |
 
-### 4.1 Start-up order
+## 3. Modules
 
-1. `instance-lock.js` takes the single-instance lock **before** the database is opened.
-2. `db.js` creates the data folders, opens SQLite (WAL mode), creates the version 1 schema and applies pending migrations.
-3. `server.js` registers signal and error handlers, loads or creates the access token, then calls in order: `recoverOnStartup()` (mark interrupted batches, kill orphans), `startRunner()` (2 s tick), `startScheduler()` (catch-up, then 15 s tick), `startMaintenance()` (backup and retention after 10 s, then every 6 h), and begins listening.
+The import graph is acyclic. Lines are source lines (`src/` is about 4,000, the dashboard about 1,250).
 
-### 4.2 HTTP server (`server.js`)
+| Module | Lines | Responsibility | Imports |
+|---|---|---|---|
+| `util.js` | 116 | `fetchWithTimeout` (deadline covers the body), line splitter, process kill, safe delete, `parse`, `originOf`, `shortUrl`, timezone date parts | none |
+| `presets.js` | 78 | Devices, networks, metric definitions and thresholds, k6 types, status lists | none |
+| `instance-lock.js` | 30 | One server per data folder | none |
+| `db.js` | 270 | Connection (read-only in a worker), version 1 schema, migrations, settings, local config, logging, SQL helpers, `freeDiskMB` | util |
+| `stats.js` | 304 | Medians, Mann–Whitney, `assessChange`, streaming accumulators, trends, verdicts | presets |
+| `plans.js` | 101 | Plan and schedule validation, estimates, `scheduleFit` | presets, util |
+| `results.js` / `results-worker.js` | 48 / 15 | The Results page, computed from a read-only connection | presets, stats, util |
+| `reports.js` | 591 | Batch, phase, overall and comparison reports, CSV, export bundle, size limit | db, presets, stats, util, tools/probe |
+| `report-task.js` / `report-worker.js` | 17 / 10 | One report request as data in, text out; the worker wrapper | reports |
+| `maintenance.js` | 138 | Backup, retention, storage info, bundle import | db, presets, util |
+| `runner.js` | 521 | Batch execution: steps, pre-flight, retries, breakers, recovery | db, presets, util, tools/* |
+| `scheduler.js` | 118 | Slot calculation, enqueueing, catch-up | db, runner, util |
+| `server.js` | 440 | HTTP server, routing, authentication, API, worker dispatch | db, presets, plans, runner, scheduler, reports, report-task, maintenance, tools/k6, util |
+| `cli.js` | 60 | Remote agent: run a plan, import bundles | loads the others on demand |
 
-A plain `node:http` server with a small route table (`route(method, pattern, handler)` with `:param` captures). Request handling order:
+`src/tools/`: `lighthouse.js` (80, fork one child per audit, timeout, cleanup), `lh-child.js` (52, one audit in its own process), `lhr.js` (75, metrics, environment, issues and profile from a result), `probe.js` (139, DNS, TLS, HTTP and CDN checks, no imports), `google.js` (135, PSI and CrUX), `crawl.js` (130, page discovery), `k6.js` (341, plan, run and parse a load test), `k6-script.js` (58, runs inside k6), `region.js` (58, VPN and reachability), `procs.js` (58, leftover process tracking).
 
-1. **Host check.** Only `localhost`, `127.0.0.1`, `::1` and `PERFWATCH_ALLOWED_HOSTNAMES` are accepted (HTTP 421 otherwise), which blocks DNS-rebinding attacks.
-2. **Public routes:** `/api/health`, `/assets/*`, `/login`, `POST /api/login` (constant-time token comparison, 600 ms delay on failure).
-3. **Authentication:** the `pw_token` cookie (HttpOnly, SameSite=Strict) or a `Bearer` token. A `?token=` link sets the cookie and redirects.
-4. **CSRF guard:** every non-GET API request must carry `X-PerfWatch: 1`.
-5. **Route handler**, then JSON serialisation with security headers (CSP `default-src 'self'`, `nosniff`, `X-Frame-Options: DENY`, `no-referrer`) and `Cache-Control: no-store`.
+```
+L0  util · presets · instance-lock
+L1  db · stats · plans
+L2  tools/*  ·  results
+L3  runner · reports · maintenance
+L4  scheduler · report-task
+L5  server · cli
+```
 
-Errors are `HttpError` (status and message shown to the user) or unexpected (logged with a stack, HTTP 500). Errors marked `expected` are request problems, not faults, and are not logged as errors. The process also logs `uncaughtException` and `unhandledRejection` and keeps running.
+## 4. State machines
 
-**API surface**
+**Batch** (`batches.status`)
+
+| Status | Set by | Meaning |
+|---|---|---|
+| `queued` | `queuePlan`, `queueLoad` | Waiting for the runner |
+| `running` | runner, when it starts the batch | At most one at any time |
+| `done`, `partial`, `failed`, `cancelled` | `finishBatch` | Derived from the measured steps; a user stop is `cancelled` |
+| `cancelled` | `cancelBatch` on a queued batch | Never started |
+| `interrupted` | `recoverOnStartup`, `healStuckBatches` | The app stopped, or the close could not be written |
+| `skipped` | scheduler | The slot came while the previous batch was still busy; final |
+
+**Step** (`steps.status`): `pending` → `running` → `done` \| `partial` \| `failed` \| `cancelled` \| `interrupted`; or `pending` → `skipped` with a reason (pre-flight, user stop, dead host, broken Chrome, full disk, missing load test). A CrUX answer of "no data" is `done` with an `ok = 0` measurement. Pre-flight and the probe are supporting steps and do not affect the batch status.
+
+## 5. Components
+
+### 5.1 Start-up
+1. `instance-lock.js` takes the lock before the database is opened. 2. `db.js` creates folders, opens SQLite in WAL mode, creates the schema, applies migrations. 3. `server.js` registers error handlers, loads or creates the token, then `recoverOnStartup()`, `startRunner()`, `startScheduler()` (catch-up first), `startMaintenance()`, and listens.
+
+### 5.2 HTTP server (`server.js`)
+A route table over `node:http`. Order of checks: `Host` allow-list (421) → URL parse (400, not logged) → public routes (`/api/health`, `/assets/*`, login) → token (cookie or Bearer, constant-time) → CSRF header `X-PerfWatch: 1` on every non-GET → handler. Responses carry a strict CSP and `no-store`. `HttpError` and errors marked `expected` are answered with their status and not logged as faults; anything else is a logged 500. The process logs `uncaughtException` and `unhandledRejection` and keeps running.
 
 | Group | Endpoints |
 |---|---|
-| Status | `GET /api/status` (running batch, steps, logs, queue, next runs, recent batches, stall seconds), `GET /api/presets`, `GET /api/health`, `GET /api/diagnostics` |
-| Settings | `GET/PUT /api/settings`, `POST /api/scheduler` (pause/resume), `POST /api/backup` |
-| Run now | `POST /api/plans/:id/run`, `POST /api/k6profiles/:id/run`: queue a batch, or answer `{ batchId, alreadyQueued: true }` when one for that plan or load test is still queued or running |
-| Plans | `GET/POST /api/plans`, `PUT/PATCH/DELETE /api/plans/:id`, `POST /api/plans/validate`, `POST /api/plans/:id/run` |
-| Load tests | `GET/POST /api/k6profiles`, `PUT/DELETE /api/k6profiles/:id`, `POST /api/k6profiles/validate` (profile and optional schedule; returns the schedule text, next run and fit warning) |
-| Batches | `GET /api/batches`, `GET/DELETE /api/batches/:id`, `POST /api/batches/:id/cancel` |
-| Analysis | `GET /api/results` (filters: days, tool, site, plan, url, device, network, region), `GET /api/phases`, `POST/PUT/DELETE /api/phases…`, `GET /api/reports/:scope/:id` (scopes: batch, phase, overall, compare; formats: md, json, csv; overall also takes `plan` and `site`) |
-| Data exchange | `POST /api/import` |
+| Status | `GET /api/status`, `/api/presets`, `/api/health` (public), `/api/diagnostics` (memory, event-loop delay, handles, sizes, `sqlCalls`) |
+| Settings | `GET/PUT /api/settings`, `POST /api/scheduler`, `POST /api/backup` |
+| Plans, load tests | `/api/plans`, `/api/k6profiles`: list, create, update, delete, `validate`, `:id/run` (answers `alreadyQueued` when that plan or load test is still queued or running) |
+| Batches | `GET /api/batches`, `GET/DELETE /api/batches/:id`, `POST …/cancel` |
+| Analysis | `GET /api/results` (days, tool, site, plan, url, device, network, region), `/api/phases`, `GET /api/reports/:scope/:id` (batch, phase, overall, compare; md, json, csv) |
+| Exchange | `POST /api/import` |
 
-`/api/diagnostics` (authenticated) exposes process memory (optionally after a forced GC with `?gc=1` when started with `--expose-gc`), event-loop delay percentiles since the last call, open handle count, tmp folder size, database size, error counts and the number of SQL statements run so far (`sqlCalls`, so the cost of a request can be measured as a difference). The soak test samples it every minute.
+### 5.3 Dashboard (`public/`)
+Plain JavaScript, hash router, inline SVG charts, no build. Polls `/api/status` while open (2 s on Overview).
 
-### 4.3 Dashboard (`public/`)
+### 5.4 Scheduler (`scheduler.js`)
+- `scheduledJobs()` lists enabled plans and load tests with an enabled schedule; the slot key is the plan id or `k6:<id>`, so slot ids never collide.
+- A schedule is an interval (`minuteOfDay % intervalMin`) or times of day, on chosen weekdays, in a named timezone. `slotFor` returns a wall-clock slot id (`3@2026-10-17T09:15`): a repeated hour at a daylight-saving change maps to the same id, a missing hour never matches.
+- `batches.slot_id` is `UNIQUE` and queueing is `INSERT OR IGNORE`, so a race or restart cannot duplicate a run.
+- Every 15 s it checks the minutes since the last tick, at most 10 back (a sleeping laptop does not cause a burst). If the job still has a queued or running batch (`activeBatchFor`), the slot is stored as `skipped`.
+- `catch-up` plans get one run for the latest missed slot of the last 24 h at start-up. `scheduleFit` warns, before saving, that a batch (audits plus attached load test) cannot fit its interval.
 
-A single-page application in plain JavaScript with a hash router (`#/`, `#/plans`, `#/results`, `#/load`, `#/reports`, `#/report/<scope>/<id>`, `#/settings`, and others). There is no build step and no framework. The page polls `/api/status` while open. Charts are drawn as inline SVG. The content security policy allows only same-origin scripts.
+### 5.5 Runner (`runner.js`)
+Polls for the oldest `queued` batch every 2 s; a `busy` flag and the `ctx` object enforce one batch at a time. The full step list is built first, so the dashboard shows everything that will happen:
 
-### 4.4 Scheduler (`scheduler.js`)
+`crawl` (optional) → `preflight` (disk, Chrome, reachability, PSI budget, API key, k6, local IP; problems become skips, only disk is fatal) → `probe` → `crux` → `psi` → per region: connect, `lighthouse` steps, disconnect (in `finally`) → `k6` (always last, alone).
 
-- `scheduledJobs()` lists everything that runs on a schedule: enabled plans and load tests (`k6_profiles.schedule`) whose schedule is enabled. Each job has a slot key: the plan id, or `k6:<id>` for a load test, so the two can never share a slot id.
-- A schedule is either an interval in minutes (`minuteOfDay % intervalMin === 0`) or a list of times of day, on chosen weekdays, in a named timezone.
-- `slotFor(plan, schedule, timestamp)` returns a wall-clock **slot id** such as `3@2026-10-17T09:15`, or null. A repeated hour at a daylight-saving change maps to the same id, so it never runs twice. A time that does not exist when clocks go forward never matches.
-- `batches.slot_id` is `UNIQUE`. `queuePlan` and `queueLoad` use `INSERT OR IGNORE`, so an enqueue race or a restart cannot create a duplicate.
-- Every 15 s the tick checks each minute since the last tick, looking back at most 10 minutes so a sleeping laptop does not produce a burst.
-- If the job already has a queued or running batch (`activeBatchFor`; for a load test only batches of kind `load` count, because an audit batch may carry the same load test as its last step), the slot is recorded as a `skipped` batch with the job's kind, so reports can compare planned with completed work. `status()` counts the skips of the last 24 hours for Overview and leaves them out of its recent list.
-- `scheduleFit` (`plans.js`) warns at validation time when a batch's estimate (audits plus the attached load test) exceeds the interval, before the first skip happens.
-- Plans with `missed: 'catch-up'` get one run for the latest missed slot in the last 24 hours at start-up.
-- `nextRun` (shown on the dashboard) checks only minutes whose remainder modulo 15 can match, because every UTC offset is a multiple of 15 minutes, and is memoised per minute.
+- **Lighthouse step:** `runs + warm-up` audits, one retry per failed audit. After a failure `checkReachable` decides: host not answering → per-origin circuit breaker (its remaining pages are skipped); host answering → failure streak, and four in a row across two pages means Chrome is the likely cause, so the rest of the batch's Lighthouse steps are skipped with the last error. Any success resets the streak.
+- **Stall detection:** `setProgress` stamps `batches.progress`; `stallSeconds` compares its age with the longest legitimate gap of the current tool.
+- **Disk:** free space is re-checked before every PSI step, Lighthouse step and the load test, against the limit as set at that moment.
+- **Finish:** `finishBatch` derives the status from the measured steps; `failed` is logged at `error`. A deleted load test keeps its step, skipped with the reason.
+- **Cancel:** a queued batch becomes `cancelled`; a running one gets `ctx.cancelled` and `control.kill()` (process-tree kill, or k6's graceful stop).
+- **Recovery:** start-up closes batches left `running` and kills orphan Chrome and k6; `healStuckBatches` does the same on a later tick if a close could not be written.
 
-### 4.5 Runner (`runner.js`)
+### 5.6 Tools
+- **Lighthouse:** one fork per audit; `lh-child.js` launches Chrome with a fresh profile (`tmp/perfwatch-chrome-*`), runs Lighthouse with a generated config, writes a gzipped artifact, reports over IPC. The parent enforces the timeout, kills the process tree and deletes the profile; the child kills Chrome if the parent disconnects. `PERFWATCH_LH_CHILD` swaps in a scripted child for tests.
+- **Probe:** at most 3 small requests and one TLS handshake per page: timing breakdown, TLS version, certificate expiry and trust, HTTP version, redirects, compression, CDN cache state, origin response time.
+- **Google:** PSI with retries (5 s, 15 s) and a daily budget in `api_usage`; CrUX cached, with its own budget, stored as field data and never mixed with lab data.
+- **Crawl:** breadth-first, depth and page limits, folder or site scope, robots.txt, query stripping, exclusions, counts of what was skipped.
+- **k6:** `buildPlan` turns a journey and type into stages and enforces the safety limits; `runK6` starts k6 with `--address 127.0.0.1:<port>` (graceful stop through `PATCH /v1/status`), reads its output through a line splitter (a chunk can end mid-line), samples generator CPU, and enforces plan duration + 5 min. The script counts CDN hits and misses and 403/429 answers. Breakpoint capacity is the highest completed rate over 5 s.
+- **Regions:** connect and disconnect commands, exit IP and country check (`ipinfo.io`), block-page detection; if PerfWatch cannot return to the local IP the batch stops.
+- **Process tracking:** PIDs go to `tmp/chrome-pids.json`; at the next start a PID is killed only if alive **and** its command line carries a PerfWatch marker (`perfwatch-chrome-` or `k6-script.js`).
 
-The runner polls for the oldest `queued` batch every 2 s and executes it. A module-level `busy` flag and the `ctx` object (batch id, `cancelled`, `control.kill`) enforce one batch at a time.
+### 5.7 Analysis workers
+The Results page can read a year of history and a report tens of thousands of runs, so both run off the main thread: `inWorker` starts one worker at a time (old generation 1,024 MB, 120 s; out-of-memory is 507, timeout 504). The worker opens its own **read-only** connection (`db.js` skips folders, schema and migrations there). Results streams rows (`iterate()`, `json_extract` for the environment) into `GroupAccumulator` and `TrendBuilder`, which keep only numbers.
 
-**A batch is built as an ordered list of steps before anything runs**, so the dashboard shows everything that will happen. Step order:
+Reports: `reportRuns` counts the runs first; above `REPORT_MAX_RUNS` (60,000) the request is refused (413) before anything starts; below `PERFWATCH_REPORT_INLINE_RUNS` (1,000, about 45 ms) it is built on the main thread, above it in a worker, and a comparison always in a worker. Both paths call `reportTask`, so the bytes are identical, and only text and a verdict return from the worker.
 
-| # | Step | Notes |
-|---|---|---|
-| 1 | `crawl` | Only if discovery is enabled. Runs first so the step list covers every page found. Failure falls back to the start pages. |
-| 2 | `preflight` | Disk space, Chrome present, page reachability, PSI budget, API key, k6 present, k6 target answering, local exit IP for regions. Problems become *skips with reasons*; only disk space is fatal. |
-| 3 | `probe` | One network-path probe per start page. |
-| 4 | `crux` | One per page and form factor. Cached. No load on the site. |
-| 5 | `psi` | One per page and strategy, within the daily budget. |
-| 6 | `region` + `lighthouse` | For each region: connect, check pages, run every page × device × network test, disconnect (always, in `finally`). |
-| 7 | `k6` | Always last and alone. |
+### 5.8 Reports (`reports.js`)
+`collect` gathers batches, steps and measurements for a scope (batch, phase, overall range, optionally one plan or site). `buildReport` makes Markdown and a JSON object together; `compareColumns` implements the multi-column comparison; CSV starts spreadsheet-formula cells with an apostrophe; `exportBundle` feeds `importBundle`.
 
-**Lighthouse step.** Each test runs `runs + warm-up` audits. A failed audit is retried once. After a failure the runner checks the host with `checkReachable`; if the host no longer answers, the step ends and the origin is added to a per-batch **circuit breaker** (`down` map), so the remaining pages of that origin are skipped with a reason instead of costing 20–150 s each. If the host does answer, the failure counts towards a per-batch **streak**: four failures in a row (the retry policy exhausted twice) spread over at least two pages means Chrome rather than the page is the likely cause, so the remaining Lighthouse steps are skipped with the last error. Any success resets the streak, and a single page Lighthouse cannot audit never costs its neighbours.
-
-**Progress and stall detection.** `setProgress` writes a timestamp to `batches.progress` at every step, attempt and k6 progress line. `stallSeconds` compares the age of that timestamp with the longest legitimate gap for the current tool (for example the Lighthouse timeout plus 60 s) and the dashboard shows a warning when it is exceeded.
-
-**Finishing.** `finishBatch` derives the batch status from the measured steps (`done`, `partial`, `failed`, `cancelled`). Pre-flight and the probe are supporting steps and do not affect it. A `failed` batch is logged at `error` level, so it counts in the 24-hour error figure. A plan whose load test was deleted keeps its k6 step, skipped with the reason (`k6Missing` in the batch snapshot).
-
-**Cancellation.** `cancelBatch` marks queued batches cancelled, or sets `ctx.cancelled` and calls `ctx.control.kill()` for the running one. That call ends the current audit process tree, or asks k6 to stop through its API.
-
-**Recovery.** On start-up, any batch left `running` becomes `interrupted` (open steps are closed, pending steps skipped) and orphan Chrome and k6 processes are killed. If a batch crashes with an exception, it is closed as `failed` in the same way; if that close itself cannot be written (a full disk), `healStuckBatches` closes it as `interrupted` on a later tick, because a batch left `running` would show as live for ever and make the scheduler skip its plan at every slot.
-
-**Free disk space** is checked in pre-flight and again before every PSI step, Lighthouse step and the load test, against the limit as it is set at that moment. When it falls below `minFreeDiskMB` mid-batch, the remaining steps are skipped with that reason and the batch is closed normally (`partial` if something finished) while the database can still be written.
-
-### 4.6 Tools (`src/tools/`)
-
-**Lighthouse (`lighthouse.js`, `lh-child.js`).** Each audit forks `lh-child.js`, which launches Chrome with a fresh profile folder (`tmp/perfwatch-chrome-*`), runs Lighthouse with a generated config (device emulation, throttling method, only the performance category), writes a gzipped artifact (metrics, environment, issues, main-thread profile) and reports back over IPC. The parent enforces a hard timeout, kills the whole process tree, and deletes the profile folder. If the parent dies, the child detects the IPC disconnect and kills its Chrome. Setting `PERFWATCH_LH_CHILD` swaps in a scripted child for tests, with the same protocol.
-
-**Probe (`probe.js`).** Built-ins only (`http`, `https`, `tls`). At most 3 small requests and one TLS handshake per page: timing breakdown (DNS, TCP, TLS, first byte), TLS version, certificate expiry and trust, HTTP version, redirect chain, compression, CDN cache headers, and an origin response time from a cache-busting request.
-
-**Google (`google.js`).** PSI with retries (5 s, 15 s) and a daily budget stored in `api_usage`; CrUX with a cache table and its own budget. CrUX results are stored as field data and never mixed with lab data.
-
-**Crawl (`crawl.js`).** Breadth-first discovery with depth and page limits, folder or whole-site scope, query-string stripping, robots.txt, extension and pattern exclusions, and a count of why pages were skipped.
-
-**k6 (`k6.js`, `k6-script.js`).** `normalizeProfile` and `buildPlan` turn a journey and test type into a stage plan and enforce the safety limits (users, duration, requests per second). `runK6` starts k6 with `--address 127.0.0.1:<free port>` so the run can be stopped with `PATCH /v1/status` (a graceful stop that keeps results), samples the generator's CPU every 5 s, parses progress lines, and enforces a hard limit of plan duration + 5 minutes. The k6 script adds counters for CDN cache hits and misses and for 403/429 responses, and writes a summary file that `parseSummary` reads. For breakpoint tests, capacity is the highest completed rate over a 5 s window (`peakThroughput`), because k6 judges limits over the whole run and stops later than the real limit.
-
-**Regions (`region.js`).** Runs the configured connect and disconnect commands, confirms the exit IP changed and the country matches (via `ipinfo.io`), and `checkReachable` detects block and challenge pages. If PerfWatch cannot return to the local IP, the batch stops.
-
-**Process tracking (`procs.js`).** Chrome and k6 PIDs are written to `tmp/chrome-pids.json`. On the next start, a tracked PID is killed only if it is alive **and** its command line contains a PerfWatch marker (`perfwatch-chrome-` or `k6-script.js`), so a recycled PID is never touched. Leftover work folders in `tmp/` are removed. Command lines are read with PowerShell on Windows and `ps` elsewhere.
-
-### 4.7 Analysis workers (`results.js`, `results-worker.js`, `report-task.js`, `report-worker.js`)
-
-The Results page can span a year of history (hundreds of thousands of rows) and a report can read tens of thousands of runs. To keep the server responsive and bounded, both are analysed off the main thread:
-
-- `server.js` (`inWorker`) starts a **worker thread** per request with `resourceLimits` (old generation 1024 MB by default), a 120 s timeout, and **one analysis at a time** (a promise queue).
-- The worker opens its own **read-only** SQLite connection and calls `computeResults`, which streams rows with `iterate()`, reads only the needed environment values with `json_extract` inside SQLite, and feeds `GroupAccumulator` and `TrendBuilder`, which keep only the numbers the statistics need.
-- Out-of-memory ends the worker and returns HTTP 507; a timeout returns 504. Both messages tell the user to choose a shorter period.
-- **Reports** use the same machinery. `reportRuns` counts the runs a report would read; a report over `REPORT_MAX_RUNS` is refused (413) before anything starts; one under `PERFWATCH_REPORT_INLINE_RUNS` (1,000 by default, about 45 ms to build) is built on the main thread, a larger one in a worker, and a comparison always in a worker. Both paths call `reportTask`, so they return the same bytes, and only text and a verdict travel back from the worker, never the run list. In a worker `db.js` opens a read-only connection and skips the folders, schema and migrations. Measured at a year of history, a 75-day overall report used to stop the server for 1.5 s and grow its heap to 345 MB; it now stops it for about 20 ms and the heap stays near 18 MB.
-- Warm-up rows are excluded in SQL, and the covering index `idx_meas_tool_time` turns a period into a range scan. A `site` filter matches every page under one origin (`instr(url, origin + '/') = 1`), a `plan` filter joins on `batches.plan_id`, and the real-user rows follow the page and site filters. The option lists include sites (origins of the pages seen) and plans.
-
-### 4.8 Reports (`reports.js`)
-
-`collect(scope, id, query)` gathers batches, steps and measurements for a scope (batch, phase, overall date range; the overall scope can be limited to one plan or to batches whose configuration snapshot names a page of one site). It **counts runs first** and refuses with HTTP 413 above `REPORT_MAX_RUNS` (60,000), before reading any rows. `buildReport` produces Markdown and a JSON object together (summary, data quality, results by tool, comparison, failures, configuration, appendix). `compareColumns` implements the multi-column comparison. `buildCsv` and `csvFromMeasurements` produce one row per run. `exportBundle` creates the bundle that remote agents hand to `importBundle`.
-
-### 4.9 Maintenance (`maintenance.js`)
-
+### 5.9 Maintenance (`maintenance.js`)
 | Job | Behaviour |
 |---|---|
-| Backup | Once per day (checked every 6 h and at start-up). Uses SQLite's incremental `backup()` (rate 256 pages per step), writes `perfwatch-YYYY-MM-DD.db.part`, then renames it into place. A second call while one runs shares the same promise. Old backups beyond `backupKeep` (7) are removed. |
-| Retention | Looks only at artifact folders that exist, yielding to the event loop every 200 folders. Deletes raw files older than `retentionDays` (90). Metrics stay. Deletes logs older than 30 days and stale files in `tmp/`. |
-| Storage info | Database size, free disk, backups. The artifacts size is measured in the background with async file calls and the Settings page shows the last value immediately. |
-| Import | Validates a bundle, whitelists final statuses, truncates strings, caps rows at 100,000 and uses a unique `import:<bundleId>` slot so a duplicate is ignored. |
+| Backup | Daily; SQLite's incremental `backup()` (256 pages a step) to `…db.part`, renamed into place (replacing the file of the same day in one step); old copies beyond `backupKeep` removed |
+| Retention | Only artifact folders that exist; yields to the server every 15 ms (not every N folders, which a slow disk turned into 450 ms freezes); deletes raw files after `retentionDays`, old logs and stale `tmp/` entries; metrics stay |
+| Storage info | Database size, free disk, backups; the artifacts size is measured in the background and the last value is shown at once |
+| Import | A bundle needs an id; validation errors are 400, anything else a logged 500; statuses are whitelisted, strings truncated, rows capped at 100,000; duplicate ids are ignored |
 
-## 5. Data model
+## 6. Data model
 
-SQLite file `data/perfwatch.db`, WAL mode, `synchronous = NORMAL`, foreign keys on, 5 s busy timeout. Prepared statements are cached (LRU, 200).
+SQLite `data/perfwatch.db`: WAL, `synchronous = NORMAL`, foreign keys on, 5 s busy timeout, prepared statements cached (LRU, 200).
 
 ```
-plans ─┐                          settings(key, value)     meta(key, value: schema_version)
-       │ plan_id                  api_usage(day, api, count)   cache(key, fetched_at, value)
-k6_profiles ─┐                    logs(id, batch_id, ts, level, msg)
-             │ profile_id
+plans ─┐                           settings   meta(schema_version)   api_usage   cache   logs
+       │ plan_id
+k6_profiles ─┐ profile_id (+ schedule)
            batches ──< steps ──(step_id)──< measurements
-              │  id, kind (audit|load), trigger, slot_id UNIQUE, status,
-              │  config, env, progress, error, source, timestamps
               └──< phase_batches >── phases
 ```
 
 | Table | Holds |
 |---|---|
-| `plans` | Name, JSON config (pages, devices, networks, runs, probe, PSI/CrUX, crawl, regions), JSON schedule, enabled. |
-| `k6_profiles` | A saved load test (journey, type, limits, permission flag) and its optional schedule (`NULL` = manual only). |
-| `batches` | One execution. `config` is a **snapshot** of the plan and load test at queue time, so later edits do not change history. `env` records versions and machine. `progress` is the live heartbeat. |
-| `steps` | The planned work of a batch, with status, run counts and reason. |
-| `measurements` | One row per run or call. `tool` is `lighthouse`, `psi`, `crux`, `probe` or `k6`. `metrics` and `env` are JSON; `artifact` points to the gzipped raw file; `warmup` marks uncounted runs. |
-| `phases`, `phase_batches` | Named groups of batches. |
-| `settings` | User-editable settings. Executables are excluded (see below). |
-| `api_usage`, `cache` | Daily Google call counts and the CrUX cache. |
-| `logs` | Per-batch and global log lines. |
+| `plans`, `k6_profiles` | Saved definitions (JSON config, JSON schedule; a load test's schedule is `NULL` for manual only) |
+| `batches` | One execution; `config` is a **snapshot** of the plan at queue time, `env` the versions and machine, `progress` the heartbeat, `slot_id` `UNIQUE` |
+| `steps` | The planned work of a batch, with status, run counts and reason |
+| `measurements` | One row per run or call (`lighthouse`, `psi`, `crux`, `probe`, `k6`); `metrics` and `env` JSON, `artifact` path, `warmup` flag |
+| `phases`, `phase_batches` | Named groups of batches |
+| `settings`, `api_usage`, `cache`, `logs`, `meta` | Editable settings, Google call counts, CrUX cache, log lines, schema version |
 
-Indexes: `idx_batches_status`, `idx_batches_plan`, `idx_steps_batch`, `idx_meas_batch`, `idx_meas_group (tool, url, device, network, region)` and `idx_meas_tool_time (tool, created_at, url, device, network, region)`.
+Indexes: `idx_batches_status`, `idx_batches_plan`, `idx_steps_batch`, `idx_meas_batch`, `idx_meas_group`, `idx_meas_tool_time` (covers the Results range scan).
 
-**Migrations.** Version 1 is the `CREATE` statements and never changes. Later versions are entries in `MIGRATIONS` (v2 moves executables to `local-config.json`; v3 adds `idx_meas_tool_time`; v4 adds `k6_profiles.schedule`). Before applying any migration to a database with data, `VACUUM INTO backups/pre-migration-v<n>-<timestamp>.db` is taken. Each migration runs in its own `BEGIN IMMEDIATE` transaction and rolls back on failure. A database newer than the code is refused.
+**Migrations** are entries in `MIGRATIONS` (v2 executables to `local-config.json`, v3 time index, v4 `k6_profiles.schedule`); version 1 never changes. Before any migration of a database with data, `VACUUM INTO backups/pre-migration-v<n>-<time>.db`; each runs in its own transaction (`tx`); a database newer than the code is refused. **Migrations run when `db.js` is imported**, so ad-hoc scripts must point `PERFWATCH_DATA` at a temporary folder.
 
-**Artifacts.** `data/artifacts/<batchId>/<name>.json.gz` holds the full per-run result (metrics, environment, top issues, main-thread profile). Reports link to them. Retention deletes the files after 90 days; the metrics rows remain.
+**Artifacts:** `data/artifacts/<batchId>/<name>.json.gz` (metrics, environment, top issues, main-thread profile). **Local configuration:** `data/local-config.json` (`chromePath`, `k6Path`, `regions`) is the only place that makes PerfWatch start a program; the API rejects changes, edits apply at the next batch.
 
-**Local configuration.** `data/local-config.json` holds `chromePath`, `k6Path` and `regions`, the only settings that make PerfWatch start a program. They are read-only in the API (`cleanSettings` rejects changes) and the file is re-read when its modification time changes, so edits apply without a restart.
+## 7. Statistics (`stats.js`, `presets.js`)
+- **Summary per test:** median (headline), min, max, standard deviation, CV, P95 only from 20 samples, n.
+- **Change between two sets of runs (`assessChange`):** better or worse only if it exceeds the metric's minimum meaningful change (or 5% of the earlier value) **and** Mann–Whitney U gives p < 0.05 (exact for small samples without ties, otherwise a normal approximation with tie and continuity correction). Fewer than 5 samples per side (4 batches for phases) is marked low confidence. Phases compare one median per batch.
+- **`detectableChange`:** the smallest difference the observed spread could have shown, so "within noise" is never read as "no change".
+- **Streaming:** `GroupAccumulator` keeps per group only numbers, batch ids and version sets; `TrendBuilder` keeps per-batch median, min, max and count; `thinTrend` limits a series to 400 points.
+- **Data quality flags:** failure rate, unstable runs (CV over `unstableCvPct`), machine-speed variation, mixed Lighthouse or Chrome versions. Verdict: Good, Needs attention, Unreliable. Field (CrUX) data is reported separately.
 
-## 6. Statistics (`stats.js`, `presets.js`)
-
-- **Per-test summary:** median (headline), min, max, standard deviation, coefficient of variation, P95 only with at least 20 samples, and n.
-- **Metric definitions** (`METRICS`) hold units, good and poor thresholds, direction and the **minimum meaningful change** per metric.
-- **Comparing two sets of runs** (`assessChange`): a change counts as better or worse only if it exceeds both the metric's minimum meaningful change (or 5% of the earlier value if larger) **and** the **Mann–Whitney U** test gives p < 0.05. The test is exact when there are no ties and both samples are small, and otherwise uses the normal approximation with tie and continuity correction. With fewer than 5 samples per side (4 batches for phases) the verdict is marked low confidence. Phases are compared on one median per batch, because runs within a batch share conditions.
-- **Detectable change** (`detectableChange`): the smallest difference the observed spread could have shown, so "within noise" is never read as "no change".
-- **Streaming accumulators:** `GroupAccumulator` keeps, per group (tool, url, device, network, region), only the numeric samples, a set of batch ids, benchmark values and version sets. `TrendBuilder` keeps the median, min, max and count per batch for each core metric. `thinTrend` limits a series to 400 points. `labGroups` wraps the accumulator for report code that has rows in memory.
-- **Data quality flags** per group: failure rate, unstable runs (CV above `unstableCvPct`), machine speed variation (benchmarkIndex), mixed Lighthouse or Chrome versions. A group verdict is *Good*, *Needs attention* or *Unreliable*.
-- **Field data** (`fieldRecords`) is the latest CrUX record per page and form factor and is reported separately.
-
-## 7. Key flows
-
-### 7.1 A scheduled batch
+## 8. Flows
 
 ```
-Scheduler tick ─► slotFor() ─► batch row (queued, slot_id) ─► Runner tick (2 s)
-   ─► build steps ─► pre-flight ─► probe ─► CrUX ─► PSI
-   ─► per region: connect ─► per test: [warm-up + N audits, retry once, circuit breaker] ─► disconnect
-   ─► k6 (if configured) ─► finishBatch ─► status done | partial | failed
+Scheduled batch
+  tick ─► slotFor ─► batch row (queued, slot_id) ─► runner tick ─► build steps ─► pre-flight
+   ─► probe ─► CrUX ─► PSI ─► [region: connect ─► audits (retry, breakers, disk check) ─► disconnect]
+   ─► k6 ─► finishBatch ─► done | partial | failed
+
+One audit
+  job file ─► fork lh-child ─► Chrome ─► Lighthouse ─► artifact .json.gz ─► IPC done
+   ─► measurements row ─► kill process tree ─► delete profile
+
+Results or large report
+  request ─► (report: count runs ─► 413 | inline | worker) ─► one-at-a-time queue
+   ─► worker: read-only DB ─► stream rows ─► numbers ─► JSON or text ─► response
+
+Stop
+  POST …/cancel ─► ctx.cancelled ─► kill (tree, or k6 PATCH /v1/status; force after 20 s)
+   ─► pending steps skipped "stopped by user" ─► batch cancelled, results kept
+
+Start-up after a crash
+  lock ─► migrate (backup first) ─► running batches ─► interrupted ─► orphan Chrome/k6 killed ─► tmp cleaned
 ```
 
-Each audit: write job file → fork `lh-child.js` → launch Chrome → Lighthouse → artifact `.json.gz` → IPC `done` → parent inserts a `measurements` row → kill process tree → delete the profile.
+## 9. Invariants
 
-### 7.2 A Results request
+| # | Always true | Mechanism | Proved by |
+|---|---|---|---|
+| 1 | One server per data folder | Exclusive SQLite transaction on `instance.lock`, released by the OS on any exit | `api.test.js` (second server; three at once; after `kill -9`) |
+| 2 | Only the main thread writes | Workers open `{ readOnly: true }` connections | By construction; exercised by `report-worker.test.js`, `results.test.js` |
+| 3 | One batch at a time | `busy` is set before the first `await`, `ctx` holds the running batch | By construction; the per-plan busy rule is tested in `scheduler.test.js` |
+| 4 | A slot runs at most once | `UNIQUE slot_id`, `INSERT OR IGNORE`, prefixed keys | `scheduler.test.js` (unit and integration) |
+| 5 | Every program PerfWatch starts is ended | Child kills Chrome if the parent goes; tree kill after each audit; marker-checked PID list | `faults.test.js`, `runner.test.js` |
+| 6 | A batch never stays `running` once the runner is idle | `finishBatch`, `abandonBatch`, `recoverOnStartup`, `healStuckBatches` | `runner.test.js` |
+| 7 | Failed and skipped work has a reason | `markStep`, `skip`, batch `error` | `runner.test.js`, `reports.test.js` |
+| 8 | The API cannot start programs | Executables only from `local-config.json` or env | `api.test.js` |
+| 9 | Every request is authenticated, same-site and for an allowed host | Token, CSRF header, `Host` allow-list, strict CSP | `api.test.js` |
+| 10 | An import cannot queue or start work | Final statuses whitelisted, id required | `api.test.js` |
+| 11 | Analysis is bounded | Memory cap, 120 s, one at a time, 60,000-run limit | `results-limits.test.js`, `scale.test.js` |
+| 12 | A backup is complete or absent; an upgrade is backed up and atomic | `.part` then rename; `VACUUM INTO` then `tx` | `backup.test.js`, `migrations.test.js` |
+| 13 | A worker report equals the main-thread report | One `reportTask` | `report-worker.test.js` |
 
-```
-GET /api/results ─► queue (one at a time) ─► Worker(read-only DB, 1 GB cap, 120 s)
-   ─► stream rows ─► GroupAccumulator + TrendBuilder ─► groups, trend, field, verdict ─► JSON
-```
+## 10. Failure modes and responses
 
-### 7.3 Stop
-
-```
-POST /api/batches/:id/cancel ─► ctx.cancelled = true ─► control.kill()
-   Lighthouse: kill process tree      k6: PATCH /v1/status (graceful), SIGINT/kill after 20 s
-   ─► pending steps skipped "stopped by user" ─► batch cancelled, results so far kept
-```
-
-## 8. Reliability and security mechanisms
-
-| Concern | Mechanism |
+| Situation | Response |
 |---|---|
-| Two servers on one data folder | Exclusive SQLite transaction on `instance.lock`, held for the process lifetime and released by the OS on any exit. |
-| Crash during a batch | `recoverOnStartup`: batch → `interrupted`, steps closed, orphan processes killed, tmp cleaned. |
-| Chrome left behind | Child kills Chrome if the parent disconnects; parent kills the tree after every audit; PID tracking with command-line markers for the next start. |
-| Hung audit | Per-audit timeout (`lighthouseTimeoutSec`, default 150 s), process tree kill. |
-| Dead or blocking site | Pre-flight reachability and challenge-page detection; circuit breaker per origin; k6 pre-flight refuses a target that answers nothing. |
-| Broken Chrome | Four consecutive reachable failures across two pages skip the batch's remaining Lighthouse steps with the last error. |
-| Duplicate runs | Wall-clock slot ids with a unique constraint (prefixed for load tests); a skip recorded if busy; Run now answers with the batch already waiting. |
-| Server freezes | Results and large reports in a worker; backup is incremental; retention and size scans yield; reports are bounded by a run-count limit; Windows `taskkill` is not awaited. |
-| Full disk | Free space is re-checked before each writing step; the batch stops cleanly with the reason, and a batch whose close could not be written is closed on a later tick. |
-| Memory growth | Streaming accumulators, capped statement cache, capped logs and warnings, capped worker heap. Verified by long soak tests (see section 9). |
-| Backup integrity | Written as `.part`, renamed when complete; migration backups before schema changes. |
-| Command execution | Executable settings only from `local-config.json` or environment variables, never from the API. |
-| Web access | Token auth (constant-time compare), `Host` allow-list, CSRF header, strict CSP and security headers, 25 MB body limit, import whitelist. |
-| Honest measurement | Warm-up run, median, outlier flags, machine-speed tracking, version notes, minimum-change and significance rules, load-test caveats (CPU, CDN, rate limiting). |
+| Crash or `kill -9` mid-batch | Start-up closes the batch as `interrupted`, kills orphans, cleans `tmp/` |
+| Hung audit | Per-audit timeout (default 150 s) and tree kill |
+| Site stops answering | `checkReachable`, per-origin breaker, remaining pages skipped |
+| Chrome itself failing | Streak breaker (4 failures, 2 pages, page reachable): rest of the batch skipped with the last error |
+| Server stalls after sending headers | Deadline covers the body (`AbortSignal.timeout`) |
+| Disk filling mid-batch | Re-checked before each writing step; clean stop; a failed close is healed on a later tick |
+| Batch longer than its interval | Warned when saving; skipped slots are counted on Overview |
+| Repeated Run now | Answered with the batch already waiting |
+| Dashboard load | Status poll: 16 statements, 35 KB; list endpoints 2 statements; reports and Results off the main thread |
+| Anonymous junk requests | 400 without a logged fault, so they cannot inflate the error figure |
+| Memory growth | Streaming accumulators, capped caches, capped worker heap; verified by soak runs |
+| Bad import | 400 for a bad bundle; real database errors are logged 500s |
 
-## 9. Testing and validation architecture
+## 11. Performance envelope
 
-| Layer | Location | Technique |
-|---|---|---|
-| Unit | `test/unit` | Pure logic: statistics, comparisons, scheduler and daylight saving, plan validation, k6 planning and parsing, crawler, probe, stall rules, soak and campaign judges. |
-| Integration | `test/integration` | The real server, runner and database in a temporary data folder (`helpers/tmpdata.js` must be imported first). Lighthouse is replaced by `helpers/fake-lh-child.js` (real processes, scripted results) and k6 by `helpers/fake-k6.mjs`. Covers API security, runner state machine, faults, Google parsing, migrations, reports, Results limits and backup under writes. |
-| End to end | `test/e2e` | Real Lighthouse in real Chrome, real k6 (contract test against the pinned version), every dashboard page in Chrome with console errors failing the test. |
-| Performance | `test/perf` | Report build time, polling endpoint cost, and a year-scale benchmark (35,040 batches) with time and memory budgets. |
-| Long runs | `scripts/` | `soak.js` (hours of back-to-back batches, dashboard polling, optional real Chrome and open browser), `validate-accuracy.js` (false-alarm and detection rates on real Lighthouse), `k6-capacity.js`, `faults-real.js`, and `campaign.js`, which runs them unattended and `campaign-report.js` turns the results into ranked findings. |
-
-The judges that decide pass or fail on memory (`scripts/soak-judge.js`) use retained memory after forced garbage collection as the authoritative signal, with noise floors (1 MB retained and heap, 5 MB process size), a step-aware trend, and checks of dashboard peak size, listeners and heap. Their rules were calibrated on recorded real runs, which are kept as fixtures in `test/fixtures`.
-
-## 10. Scale characteristics
-
-Measured on a year of 15-minute batches (35,040 batches, 280,000 runs, about 340 MB database):
+Measured on a year of 15-minute batches (35,040 batches, 280,000 runs, about 340 MB) by `test/perf/scale.test.js` and `api-bench.test.js`; timings depend on the machine.
 
 | Operation | Result |
 |---|---|
-| Dashboard endpoints | Under 100 ms. The status poll of a running 200-step batch: 16 SQL statements and 35 KB (28 and 63 KB before the poll sent only the current step's attempts and the lists were fetched in groups) |
-| Results for a year | About 4 s, in a worker, without freezing the server |
-| Longest server stall, reports included | About 40 ms (a 30-day overall report: 39 ms; 75 days: 18 ms) |
-| Backup of a 126 MB database | Longest pause 70 ms |
-| Start-up jobs | About 160 ms |
-| Report | Up to 60,000 runs, built in a worker above 1,000 runs; larger requests get HTTP 413 with advice, refused in about 80 ms |
+| Status poll, running 200-step batch | 16 SQL statements, 35 KB (was 28 and 63 KB) |
+| Plans, load tests, phases lists | 2 statements each (was 11, 21, 9 for 10, 10, 8 items) |
+| Results for a year | About 4 s, in a worker, other requests wait about 25 ms |
+| Report | Built in a worker from 1,000 runs; other requests wait 20–40 ms (was 0.6–1.5 s, heap 345 MB, now about 18 MB); oversize refused in about 80 ms |
+| Backup | Longest pause about 50–70 ms |
+| Start-up jobs | Longest freeze about 190–200 ms (was 460–480 ms on a slow disk) |
+| Retained memory in long runs | Flat after warm-up (about 17 MB) |
 
-Long real runs showed no growth in retained memory beyond a small warm-up, no leftover Chrome processes and flat batch duration.
+## 12. Configuration reference
 
-## 11. Extending PerfWatch
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `PORT`, `HOST` | `8787`, `127.0.0.1` | Where the server listens |
+| `PERFWATCH_ALLOWED_HOSTNAMES` | none | Extra `Host` names |
+| `PERFWATCH_DATA` | `./data` | Data folder |
+| `GOOGLE_API_KEY` | none | PSI and CrUX key (overrides Settings) |
+| `PERFWATCH_CHROME_PATH`, `PERFWATCH_K6_PATH` | none | Override `local-config.json` |
+| `PERFWATCH_RESULTS_MEM_MB` | `1024` | Analysis worker memory limit |
+| `PERFWATCH_REPORT_MAX_RUNS` | `60000` | Largest report, in runs |
+| `PERFWATCH_REPORT_INLINE_RUNS` | `1000` | Reports below this are built on the main thread (`0` sends all to the worker) |
+| `PERFWATCH_LH_CHILD` | `lh-child.js` | Replaces the audit child (tests) |
 
-| To add… | Touch |
+Settings (editable in the dashboard): `googleApiKey`, `psiDailyBudget`, `cruxDailyBudget`, `cruxCacheHours`, `lighthouseTimeoutSec`, `k6MaxVUs`, `k6MaxDurationMin`, `k6MaxRps`, `retentionDays`, `logRetentionDays`, `backupKeep`, `minFreeDiskMB`, `unstableCvPct`, `defaultTimezone`, `paused`. File-only: `chromePath`, `k6Path`, `regions`.
+
+Data folder: `perfwatch.db`, `local-config.json`, `artifacts/`, `backups/`, `tmp/`, `access-token`, `instance.lock`, `instance.pid`.
+
+## 13. Testing architecture
+
+| Layer | Where | Technique |
+|---|---|---|
+| Unit | `test/unit` | Pure logic: statistics, comparisons, scheduler and daylight saving, plans, k6, crawler, probe, line splitting and deadlines, stall rules, soak and campaign judges |
+| Integration | `test/integration` | Real server, runner and database in a temporary folder (`helpers/tmpdata.js` first); the audit child is `fake-lh-child.js` (real processes, scripted results) and k6 is `fake-k6.mjs` |
+| End to end | `test/e2e` | Real Lighthouse in real Chrome, real k6 (contract), every dashboard page in light and dark mode with console errors failing the test |
+| Performance | `test/perf` | Report time, statements per request, year-scale budgets for time, freeze and heap |
+| Long runs | `scripts/` | `soak.js`, `validate-accuracy.js`, `k6-capacity.js`, `faults-real.js`, and `campaign.js` (all of them unattended, ranked findings in `campaign-results/`) |
+
+Memory is judged by `scripts/soak-judge.js` on retained memory after a forced collection, with noise floors, a step-aware trend, and spike detection; its rules were calibrated on recorded real runs kept in `test/fixtures`.
+
+## 14. Extending
+
+| To add | Touch |
 |---|---|
-| A device or network profile | `src/presets.js` (`DEVICES`, `NETWORKS`). |
-| A lab metric | `src/presets.js` (`METRICS`), `src/tools/lhr.js` (`extractMetrics`), and the display columns in `reports.js` and `public/assets/app.js`. |
-| A new measurement tool | A module in `src/tools/`, a step type and block in `runner.js`, a `tool` value in `measurements`, a report section in `reports.js`, and a stall limit in `stallSeconds`. |
-| A schema change | A new entry in `MIGRATIONS` and a bump of `SCHEMA_VERSION` in `db.js`, with a migration test. |
-| A new API route | `route(...)` in `server.js`, input validation in the handler, and an integration test. |
+| A device or network profile | `presets.js` |
+| A lab metric | `presets.js` (`METRICS`), `tools/lhr.js` (`extractMetrics`), the columns in `reports.js` and `app.js` |
+| A measurement tool | A module in `tools/`, a step type in `runner.js`, a `tool` value, a report section, a limit in `stallSeconds` |
+| A schema change | A `MIGRATIONS` entry, bump `SCHEMA_VERSION`, a migration test |
+| An API route | `route(...)` in `server.js`, validation in the handler, an integration test |
 
-## 12. Known limits
+## 15. Known limits
 
-- A single process and a single batch at a time by design; PerfWatch is a monitor for a handful of sites, not a distributed testing service.
-- All measurements are taken from one machine (plus optional VPN regions or remote agents), so CPU-relative throttling is comparable only on the same machine.
-- LCP under simulated throttling is a weak detector of changes below about 270 ms; TTFB, FCP and TBT are reliable for small server-side changes.
-- Pages built only with JavaScript links are not discovered by the crawler.
-- Windows needs PowerShell for orphan detection; if processes cannot be inspected, none are killed.
-- Known but unchanged, because none was observed in the long runs: slots missed while scheduling is paused or while the machine sleeps for more than 10 minutes leave no `skipped` row; the PSI and CrUX daily budgets reset at UTC midnight and are shared by all plans; a start page that redirects to another origin is measured and stored under the requested URL without a warning; if the exit-IP lookup fails at VPN disconnect, the return to the local connection cannot be confirmed.
+- One process, one batch at a time, by design: a monitor for a handful of sites, not a distributed load service.
+- All measurements come from one machine (plus VPN regions or remote agents), so CPU-relative throttling compares only on the same machine. Simulated LCP is a weak detector of changes under about 270 ms; TTFB, FCP and TBT are reliable.
+- The crawler does not follow links built only by JavaScript. Windows needs PowerShell to inspect processes; if they cannot be inspected, none is killed.
+- Known, observed to cost nothing so far, not changed: `writeLocalConfig` is not atomic (written only by the CLI and migration v2); pre-flight still asks `ipinfo.io` when it is already fatal; the k6 force-kill timer is not cleared after exit; `pending()` costs one query per step; `runBatchById` (CLI and tests) ignores `busy`; the probe uses an idle timeout, not a total deadline.
+- Slots missed while scheduling is paused or the machine sleeps over 10 minutes leave no `skipped` row; PSI and CrUX budgets reset at UTC midnight and are shared by all plans; a start page that redirects to another origin is stored under the requested URL without a warning; if the exit-IP lookup fails at VPN disconnect, the return to the local connection cannot be confirmed.
+- Refusing an oversize report counts its runs on the main thread (20–150 ms depending on the machine).

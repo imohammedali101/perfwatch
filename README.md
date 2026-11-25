@@ -252,8 +252,9 @@ HOST=0.0.0.0 PERFWATCH_ALLOWED_HOSTNAMES=my-pc.local npm start
 | `PERFWATCH_DATA` | `./data` | Data folder. |
 | `GOOGLE_API_KEY` | none | PSI and CrUX key (overrides the one in Settings). |
 | `PERFWATCH_CHROME_PATH`, `PERFWATCH_K6_PATH` | none | Override `local-config.json`. |
-| `PERFWATCH_RESULTS_MEM_MB` | `1024` | Memory limit for the Results analysis. |
+| `PERFWATCH_RESULTS_MEM_MB` | `1024` | Memory limit for the Results page and large reports (each is built in its own thread). |
 | `PERFWATCH_REPORT_MAX_RUNS` | `60000` | Largest report, in runs. |
+| `PERFWATCH_REPORT_INLINE_RUNS` | `1000` | Reports with fewer runs are built in the main thread; larger ones in a separate thread (`0` sends all of them there). |
 
 ## Data folder
 
@@ -314,7 +315,7 @@ The tests use Node's built-in runner, so no test framework is installed.
 
 | Command | What it proves | Time |
 |---|---|---|
-| `npm test` | 180 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
+| `npm test` | 187 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
 | `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
 | `npm run test:perf` | Report build time on 12,000 runs, cost of the endpoints the dashboard polls (including SQL statements per poll while a large batch runs), and a year-scale benchmark (35,040 batches) with time, freeze and memory budgets for Results, reports, backup and start-up. | ~1 min |
 | `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%) and detection of known +300 ms regressions. Suggests minimum-change values. | 30–90 min |
