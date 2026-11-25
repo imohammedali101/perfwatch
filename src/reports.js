@@ -355,11 +355,14 @@ export function loadTestCaveats(k) {
 
 const testLabel = (g) => `${short(g.url)}, ${deviceLabel(g.device)}, ${networkLabel(g.network)}${g.region && g.region !== 'local' && g.region !== 'google' ? `, ${g.region}` : ''}`;
 
+/** A run's raw file: { state: 'none' } (never had one, e.g. imported), 'expired' (removed by retention), 'unreadable' (damaged), or 'ok' with its data. */
 function readArtifact(rel) {
-  if (!rel) return null;
+  if (!rel) return { state: 'none' };
   const file = path.join(DATA_DIR, rel);
-  if (!file.startsWith(DATA_DIR)) return null; // a missing file is caught below
-  try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString()); } catch { return null; }
+  if (!file.startsWith(DATA_DIR)) return { state: 'unreadable' };
+  let raw;
+  try { raw = fs.readFileSync(file); } catch (e) { return { state: e.code === 'ENOENT' ? 'expired' : 'unreadable' }; }
+  try { return { state: 'ok', data: JSON.parse(zlib.gunzipSync(raw).toString()) }; } catch { return { state: 'unreadable' }; }
 }
 
 // ---------- the report ----------
@@ -453,10 +456,14 @@ export function buildReport(scope, id, q = {}) {
 `);
   const latestRun = new Map(); // test key → its latest successful run
   for (const m of data.measurements) if (m.tool === 'lighthouse' && m.ok && !m.warmup) latestRun.set(groupKey(m), m);
+  let expired = 0, unreadable = 0;
+  const notices = [];
   for (const g of labLh) {
     md.push(`#### ${testLabel(g)}\n`);
     md.push(table(head, metricRows(g, [...CORE_METRICS, 'tti', 'bytes', 'requests'])));
-    const art = issueKeys.has(g.key) ? readArtifact(latestRun.get(g.key)?.artifact) : null;
+    const file = issueKeys.has(g.key) ? readArtifact(latestRun.get(g.key)?.artifact) : { state: 'none' };
+    if (file.state === 'expired') expired++; else if (file.state === 'unreadable') unreadable++;
+    const art = file.data;
     const issues = art?.issues || [];
     if (issues.length) {
       md.push('Top improvement opportunities (latest run):\n');
@@ -471,6 +478,10 @@ export function buildReport(scope, id, q = {}) {
       md.push(`Where the browser's time went (latest run, simulated device):\n\n${lines.join('\n')}\n`);
     }
   }
+  const days = getSettings().retentionDays, total = issueKeys.size;
+  if (expired) notices.push(`Raw file${expired === 1 ? '' : 's'} for ${expired} of ${total} test${total === 1 ? '' : 's'} ${expired === 1 ? 'was' : 'were'} removed after ${days} days, so the opportunities and the main-thread breakdown are not shown for ${expired === 1 ? 'it' : 'them'}. Batches in a phase keep their raw files.`);
+  if (unreadable) notices.push(`Raw file${unreadable === 1 ? '' : 's'} for ${unreadable} of ${total} test${total === 1 ? '' : 's'} could not be read (damaged), so the opportunities and the main-thread breakdown are not shown for ${unreadable === 1 ? 'it' : 'them'}.`);
+  if (notices.length) md.push(notices.map((n) => `_${n}_`).join('\n\n') + '\n');
   if (labPsi.length) {
     md.push('### 3b. Lab: PageSpeed Insights (Google servers)\n');
     md.push('PSI runs on Google hardware in a location Google chooses, so it will differ from local Lighthouse. Use it as a cross-check, not a replacement.\n');
@@ -582,7 +593,7 @@ export function buildReport(scope, id, q = {}) {
   md.push('## 7. Appendix: every run\n');
   const runRows = data.measurements.filter((m) => m.tool === 'lighthouse' || m.tool === 'psi').slice(0, 400).map((m) => [
     `#${m.batch_id}`, fmtDate(m.created_at, tz), testLabel(m), m.warmup ? 'warm-up' : String(m.run_index + 1 - (data.batches.find((b) => b.id === m.batch_id)?.config?.plan?.warmup ? 1 : 0)),
-    m.ok ? 'OK' : 'Failed', fmt('score', m.metrics?.score), fmt('lcp', m.metrics?.lcp), fmt('tbt', m.metrics?.tbt), fmt('cls', m.metrics?.cls), m.env?.benchmarkIndex ? String(Math.round(m.env.benchmarkIndex)) : '–', m.artifact || '–']);
+    m.ok ? 'OK' : 'Failed', fmt('score', m.metrics?.score), fmt('lcp', m.metrics?.lcp), fmt('tbt', m.metrics?.tbt), fmt('cls', m.metrics?.cls), m.env?.benchmarkIndex ? String(Math.round(m.env.benchmarkIndex)) : '–', m.artifact ? (fs.existsSync(path.join(DATA_DIR, m.artifact)) ? m.artifact : 'expired') : '–']);
   md.push(table(['Batch', 'Time', 'Test', 'Run', 'Result', 'Score', 'LCP', 'TBT', 'CLS', 'Bench', 'Raw file'], runRows));
   if (data.measurements.length > 400) md.push(`_Showing the first 400 runs. The JSON and CSV exports contain all ${data.measurements.length}._\n`);
 

@@ -10,7 +10,7 @@ import { db, run, now } from '../../src/db.js';
 import { startServer } from '../helpers/server.js';
 import { seedYear } from '../helpers/year-db.js';
 
-let srv, batches;
+let srv, batches, backupFile;
 before(async () => {
   seedYear({ db, run, now }, 12000); // about 110 MB
   batches = db.prepare('SELECT COUNT(*) n FROM batches').get().n;
@@ -30,6 +30,7 @@ test('backup keeps the server responsive, even with writes during it, and produc
   const ms = performance.now() - t0;
   stop = true; await Promise.all([poll, writer]);
   assert.equal(r.status, 200, r.text);
+  backupFile = r.json.file;
   console.log(`backup of ${(fs.statSync(path.join(TEST_DATA, 'perfwatch.db')).size / 1048576).toFixed(0)} MB: ${Math.round(ms)} ms, longest freeze ${Math.round(stall)} ms, ${answered} answers and ${writes} writes during it`);
   // A blocking backup (VACUUM INTO) answers about once; an incremental one answers dozens of times. The strict freeze budget
   // lives in test/perf/scale.test.js, which runs alone: this file shares the machine with process-spawning tests, and a
@@ -61,4 +62,19 @@ test('the Settings page answers at once; the raw-file size appears when its back
   let mb = first.json.storage.artifactsMB;
   for (let i = 0; i < 50 && mb == null; i++) { await new Promise((r) => setTimeout(r, 200)); mb = (await srv.api('GET', '/api/settings')).json.storage.artifactsMB; }
   assert.ok(Math.abs(mb - 2) < 0.05, `measured ${mb} MB for two 1 MB files`);
+});
+
+test('a restored backup starts a server that serves its history (a backup nobody has restored is only a hope)', async () => {
+  const dir = fs.mkdtempSync(path.join(path.dirname(TEST_DATA), 'perfwatch-restore-'));
+  fs.copyFileSync(backupFile, path.join(dir, 'perfwatch.db'));
+  const restored = await startServer({ dataDir: dir });
+  try {
+    assert.equal((await restored.api('GET', '/api/status')).status, 200);
+    const list = (await restored.api('GET', '/api/batches?limit=3')).json;
+    assert.equal(list.length, 3);
+    const one = await restored.api('GET', `/api/batches/${list[0].id}`);
+    assert.equal(one.status, 200);
+    assert.match(one.json.report.markdown, /Performance report|Load test report/, 'a report builds from the restored database');
+    assert.equal((await restored.api('GET', '/api/results?days=3650&tool=lighthouse')).status, 200);
+  } finally { await restored.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

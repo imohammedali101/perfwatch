@@ -6,6 +6,10 @@ import { run, now } from '../../src/db.js';
 import { buildReport, buildCompareReport, buildCsv, exportBundle } from '../../src/reports.js';
 import { importBundle } from '../../src/maintenance.js';
 import { PLAN, seedBatch } from '../helpers/seed.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { DATA_DIR } from '../../src/db.js';
 
 const batches = [];
 const seed = (lcps, opts) => batches.push(seedBatch(lcps, opts));
@@ -82,4 +86,29 @@ test('a comparison under different conditions is flagged in the report and does 
   assert.match(n.markdown, /\*\*Not comparable:\*\*/);
   assert.match(n.markdown, /\| Not comparable \|/);
   assert.match(n.markdown, /cannot be compared/);
+});
+
+test('a report says when raw files are expired or unreadable, instead of silently leaving sections out', () => {
+  const setFile = (batch, content) => {
+    const rel = path.join('artifacts', String(batch), 'lh-1-0.json.gz');
+    run('UPDATE measurements SET artifact = ? WHERE batch_id = ?', rel, batch);
+    if (content !== null) { fs.mkdirSync(path.dirname(path.join(DATA_DIR, rel)), { recursive: true }); fs.writeFileSync(path.join(DATA_DIR, rel), content); }
+    return rel;
+  };
+  const gone = seedBatch([2000, 2010, 1990, 2005, 1995]);
+  const goneRel = setFile(gone, null); // the file was removed by retention
+  const expired = buildReport('batch', gone).markdown;
+  assert.match(expired, /raw files? for 1 of 1 test.* (was|were) removed after 90 days/i);
+  assert.match(expired, new RegExp(`\\| expired \\|`), 'the appendix no longer prints a path to a file that is gone');
+  assert.ok(!expired.includes(goneRel.replace(/\\/g, '/')) || /expired/.test(expired));
+
+  const bad = seedBatch([2000, 2010, 1990, 2005, 1995]);
+  setFile(bad, 'not gzip at all');
+  assert.match(buildReport('batch', bad).markdown, /could not be read/);
+
+  const fine = seedBatch([2000, 2010, 1990, 2005, 1995]);
+  setFile(fine, zlib.gzipSync(JSON.stringify({ issues: [{ title: 'Reduce unused JavaScript', display: '1.2 s' }] })));
+  const ok = buildReport('batch', fine).markdown;
+  assert.match(ok, /Reduce unused JavaScript/);
+  assert.doesNotMatch(ok, /removed after 90 days|could not be read/);
 });

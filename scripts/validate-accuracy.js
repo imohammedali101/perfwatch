@@ -7,8 +7,13 @@
 // With --runs above 5 it also repeats every comparison using only the first 5 runs of each test, so
 // the value of extra runs is measured from the same data.
 //
-// Usage: npm run validate:accuracy -- [--batches 8] [--runs 5] [--device moto-g-power] [--network slow-4g] [--json out.json]
-// Takes roughly batches × 3 pages × (runs + 1) × 25 s. Keep the machine otherwise idle.
+// It also prints how much of the run-to-run variation is shared by all runs of one batch (the intraclass correlation, ICC).
+// The local pages above are nearly deterministic, so their ICC says little about a real site. With --url the same batches
+// are measured on YOUR page instead: no known regressions are injected, so only the false-alarm rate and the variation
+// table are produced, and that ICC is the one that matters for how much a comparison of two single batches can be trusted.
+//
+// Usage: npm run validate:accuracy -- [--batches 8] [--runs 5] [--device moto-g-power] [--network slow-4g] [--json out.json] [--url https://your.site/]
+// Takes roughly batches × 3 pages × (runs + 1) × 25 s (one third of that with --url). Keep the machine otherwise idle.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,12 +32,14 @@ const { assessChange, quantile, varianceComponents } = await import('../src/stat
 const { METRICS } = await import('../src/presets.js');
 const { startSite } = await import('../test/helpers/site.js');
 
-const site = await startSite();
-const PAGES = {
+const REAL_URL = arg('url');
+const site = REAL_URL ? null : await startSite();
+const PAGES = REAL_URL ? { base: REAL_URL } : {
   base: `${site.origin}/heavy?busy=0`,
   slowServer: `${site.origin}/heavy?busy=0&delay=300`,
   heavyScript: `${site.origin}/heavy?busy=300`,
 };
+if (REAL_URL) console.log(`Real-site mode: ${REAL_URL}. No known regression is injected, so only false alarms and the variation table are measured.\n`);
 const METRIC_IDS = ['score', 'fcp', 'lcp', 'tbt', 'cls', 'si', 'ttfb'];
 
 const p = normalizePlan({ urls: Object.values(PAGES), devices: [DEVICE], networks: [NETWORK], runs: RUNS, warmup: true, probe: { enabled: false } }, { regions: [] });
@@ -50,14 +57,14 @@ for (let i = 0; i < BATCHES; i++) {
   console.log(`Batch ${i + 1}/${BATCHES} finished in ${Math.round(batchSec.at(-1))} s${failed ? ` (${failed} failed attempts)` : ''}`);
   batches.push(id);
 }
-await site.close();
+await site?.close();
 
 /** The first `take` measured runs of a test in a batch. */
 const samples = (batchId, url, metric, take) => all("SELECT metrics FROM measurements WHERE batch_id = ? AND url = ? AND tool = 'lighthouse' AND ok = 1 AND warmup = 0 ORDER BY id", batchId, url)
   .slice(0, take).map((r) => JSON.parse(r.metrics)[metric]).filter(Number.isFinite);
 const med = (xs) => quantile([...xs].sort((a, b) => a - b), 0.5);
 
-const regressions = [
+const regressions = REAL_URL ? [] : [
   ['+300 ms server delay', PAGES.slowServer, ['ttfb', 'lcp', 'fcp']],
   ['+300 ms main-thread work', PAGES.heavyScript, ['tbt']],
 ];

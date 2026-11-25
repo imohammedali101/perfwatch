@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { backup as sqliteBackup } from 'node:sqlite';
-import { db, get, run, tx, now, log, getSettings, freeDiskMB, DIRS, DATA_DIR, DB_PATH } from './db.js';
+import { db, all, get, run, tx, now, log, getSettings, freeDiskMB, DIRS, DATA_DIR, DB_PATH } from './db.js';
 import { safeRmSync } from './util.js';
 import { FINAL_STATUSES } from './presets.js';
 
@@ -41,19 +41,21 @@ async function backupIfDue() {
 // Metrics stay forever. Only bulky raw files and old logs expire.
 // Looks only at batch folders that still exist (not at every batch in history) and yields to the server regularly,
 // so a long history cannot freeze it (the old version checked 26,000 folders in one go).
-async function retention() {
+export async function retention() {
   const s = getSettings();
   const cutoff = new Date(Date.now() - s.retentionDays * 86400e3).toISOString();
   const dirs = fs.readdirSync(DIRS.artifacts).filter((n) => /^\d+$/.test(n));
   const finishedAt = db.prepare('SELECT finished_at FROM batches WHERE id = ?');
+  // The raw files of batches that belong to a phase are the evidence behind a baseline: they are not expired with the rest.
+  const inPhase = new Set(all('SELECT DISTINCT batch_id FROM phase_batches').map((r) => r.batch_id));
   let removed = 0, sliceStart = performance.now();
   for (let i = 0; i < dirs.length; i++) {
     // Yield by time, not by count: on a slow disk (or with a virus scanner watching the folder) 200 synchronous removals took 450 ms.
     if (performance.now() - sliceStart > 15) { await yieldToServer(); sliceStart = performance.now(); }
     const b = finishedAt.get(Number(dirs[i]));
-    if (b?.finished_at && b.finished_at < cutoff && safeRmSync(path.join(DIRS.artifacts, dirs[i]))) removed++;
+    if (b?.finished_at && b.finished_at < cutoff && !inPhase.has(Number(dirs[i])) && safeRmSync(path.join(DIRS.artifacts, dirs[i]))) removed++;
   }
-  if (removed) log(null, 'info', `Retention: removed raw files for ${removed} batches older than ${s.retentionDays} days (metrics kept)`);
+  if (removed) log(null, 'info', `Retention: removed raw files for ${removed} batches older than ${s.retentionDays} days (metrics kept; batches in a phase keep theirs)`);
   run('DELETE FROM logs WHERE ts < ?', new Date(Date.now() - s.logRetentionDays * 86400e3).toISOString());
   for (const name of fs.readdirSync(DIRS.tmp)) {
     const p = path.join(DIRS.tmp, name);
