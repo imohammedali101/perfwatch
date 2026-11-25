@@ -92,3 +92,14 @@ test('site and plan filters: one site or one plan at a time, and the real-user s
   assert.deepEqual(page.field.map((x) => x.url), [B]);
   assert.equal((await get()).field.length, 2);
 });
+
+test('the Results page flags a page whose final URL changed during the period', async () => {
+  const C = 'https://moved.test/';
+  const b = Number(run("INSERT INTO batches(name, kind, trigger, status, config, created_at, finished_at) VALUES ('t', 'audit', 'manual', 'done', '{}', ?, ?)", now(), now()).lastInsertRowid);
+  for (const finalUrl of ['https://moved.test/', 'https://moved.test/', 'https://www.moved.test/en/']) {
+    run("INSERT INTO measurements(batch_id, tool, url, device, network, region, run_index, warmup, ok, metrics, env, created_at) VALUES (?, 'lighthouse', ?, 'moto-g-power', 'slow-4g', 'local', 0, 0, 1, ?, ?, ?)",
+      b, C, JSON.stringify({ score: 80, lcp: 2000, tbt: 10, cls: 0, fcp: 1000, si: 2000, ttfb: 100 }), JSON.stringify({ lighthouseVersion: '13.5.0', benchmarkIndex: 2000, chromeVersion: '155.0.1.2', finalUrl }), now());
+  }
+  const g = (await get(`&url=${encodeURIComponent(C)}`)).groups[0];
+  assert.match(g.flags.map((f) => f.text).join(' | '), /Final page changed during this period \(https:\/\/moved\.test\/ → https:\/\/www\.moved\.test\/en\)/);
+});

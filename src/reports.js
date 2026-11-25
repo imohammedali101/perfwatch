@@ -5,7 +5,7 @@ import { all, get, parse, getSettings, DATA_DIR } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES, PROBLEM_STEPS } from './presets.js';
 import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange, groupKey } from './stats.js';
 import { probeFlags } from './tools/probe.js';
-import { shortUrl as short, partsIn } from './util.js';
+import { shortUrl as short, partsIn, pageIdentity } from './util.js';
 
 export const deviceLabel = (id) => DEVICES[id]?.label || (id?.startsWith('psi-') ? `PSI ${id.slice(4)}` : id);
 export const networkLabel = (id) => NETWORKS[id]?.label || id;
@@ -138,6 +138,11 @@ const configSig = (col, key) => {
     chrome: uniqJoin(ms.map((m) => m.env?.chromeVersion?.split('.')[0])),
     emulation: uniqJoin(ms.map((m) => (m.env?.throttling || m.env?.screen ? JSON.stringify([m.env.throttling ?? null, m.env.screen ?? null]) : null))),
     cfgs: uniqJoin(col.data.batches.filter((b) => inBatches.has(b.id)).map((b) => `${b.config?.plan?.runs}|${b.config?.plan?.method}`)),
+    lhMajor: uniqJoin(ms.map((m) => m.env?.lighthouseVersion?.split('.')[0])),
+    method: uniqJoin(ms.map((m) => m.env?.throttlingMethod)),
+    warmup: uniqJoin(col.data.batches.filter((b) => inBatches.has(b.id)).map((b) => (b.config?.plan?.warmup === false ? 'off' : 'on'))), // the plan default is on
+    speed: median(ms.map((m) => m.env?.benchmarkIndex)),
+    final: uniqJoin(ms.map((m) => (m.env?.finalUrl ? pageIdentity(m.env.finalUrl) : null))),
   };
 };
 
@@ -155,6 +160,29 @@ function columnSamples(col, key, metricId) {
   return [...byBatch.values()].map((xs) => median(xs)).filter(Number.isFinite);
 }
 const MIN_SAMPLES = { batch: 5, phase: 4 };
+
+/**
+ * Were two columns measured alike enough for a change between them to mean something about the page?
+ *   comparable      same versions, emulation, throttling and warm-up: an ordinary verdict
+ *   qualified       something that can move the numbers differs (Chrome major, a Lighthouse minor, warm-up, machine speed,
+ *                   where the page ended up): the direction is kept but marked, and it does not count towards the headline
+ *   not-comparable  the measurement itself differs (emulation or throttling values, throttling method, Lighthouse major):
+ *                   no better or worse is given
+ * A value that was not recorded for a column never counts as a difference.
+ */
+export function comparability(a, b) {
+  const differ = (f) => a[f] && b[f] && a[f] !== b[f];
+  const not = [], qualified = [];
+  if (differ('emulation')) not.push('device emulation or network throttling values differ');
+  if (differ('method')) not.push(`throttling method differs (${a.method} vs ${b.method})`);
+  if (differ('lhMajor')) not.push(`Lighthouse major version differs (${a.lhMajor} vs ${b.lhMajor})`);
+  if (differ('chrome')) qualified.push(`Chrome major version differs (${a.chrome} vs ${b.chrome})`);
+  if (differ('versions') && !differ('lhMajor')) qualified.push(`Lighthouse version differs (${a.versions} vs ${b.versions})`);
+  if (differ('warmup')) qualified.push('the warm-up run was on in one column and off in the other');
+  if (a.speed > 0 && b.speed > 0 && Math.abs(b.speed - a.speed) / a.speed > 0.2) qualified.push(`test machine speed differs by ${Math.round((Math.abs(b.speed - a.speed) / a.speed) * 100)}%`);
+  if (differ('final')) qualified.push(`the page ended at a different address (${a.final} vs ${b.final})`);
+  return { level: not.length ? 'not-comparable' : qualified.length ? 'qualified' : 'comparable', reasons: [...not, ...qualified] };
+}
 
 export function compareColumns(columns, s) {
   for (const c of columns) c.groups = labGroups(c.data.measurements, s);
@@ -178,6 +206,7 @@ export function compareColumns(columns, s) {
     if (present.length < 2) continue;
     const first = present[0], last = present[present.length - 1];
     const g0 = cells[last];
+    const info = comparability(configSig(columns[first], key), configSig(columns[last], key)); // the pair that is actually assessed
     const rows = [];
     for (const id of CMP_METRICS) {
       const vals = cells.map((g) => g?.metrics[id]?.median ?? null);
@@ -185,10 +214,13 @@ export function compareColumns(columns, s) {
       const kind = columns[first].kind === 'phase' && columns[last].kind === 'phase' ? 'phase' : 'batch';
       const r = assessChange(METRICS[id], columnSamples(columns[first], key, id), columnSamples(columns[last], key, id), MIN_SAMPLES[kind]);
       if (!r) continue;
+      const assessment = info.level === 'not-comparable' ? 'Not comparable'
+        : info.level === 'qualified' && (r.assessment === 'Better' || r.assessment === 'Worse') ? `${r.assessment} (conditions differ)` : r.assessment;
+      const confident = info.level === 'not-comparable' ? false : r.confident;
       const known = vals.filter((x) => x != null);
       const best = METRICS[id].higherBetter ? Math.max(...known) : Math.min(...known);
       rows.push({ id, metric: METRICS[id].label, values: vals, ns: cells.map((g) => g?.metrics[id]?.n ?? 0), diff: r.diff, change: r.changePct, p: r.p, best, threshold: r.threshold, detectable: r.detectable,
-        assessment: r.assessment, confident: r.confident });
+        assessment, confident });
     }
     const warnings = [];
     const sigs = present.map((i) => configSig(columns[i], key));
@@ -197,7 +229,7 @@ export function compareColumns(columns, s) {
     if (differs('chrome')) warnings.push('Chrome major version differs between columns');
     if (differs('emulation')) warnings.push('Device emulation or network throttling values differ between columns');
     if (differs('cfgs')) warnings.push('Runs per test or throttling method differs between columns');
-    tests.push({ key, label: testLabel(g0), rows, warnings, missing: columns.length - present.length });
+    tests.push({ key, label: testLabel(g0), rows, warnings, comparability: info, missing: columns.length - present.length });
   }
   return { columns: columns.map((c) => ({ label: c.label, kind: c.kind, id: c.id })), glance, commonTests: common.size, testsAnywhere: allLh.size, tests };
 }
@@ -226,7 +258,10 @@ function compareMarkdown(cmp, h = '###') {
     // Where the run-to-run spread is larger than the metric's minimum change, say how big a change
     // these runs could actually show, so "Within noise" is not read as "no change".
     const blind = t.rows.filter((r) => r.assessment === 'Within noise' && r.detectable != null && r.detectable > r.threshold * 1.1 && Math.abs(r.diff) < r.detectable);
-    const notes = [...t.warnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${labels.length} columns (shown as –).`] : []),
+    const info = t.comparability, why = info.reasons.join('; ');
+    const settingWarnings = info.level === 'comparable' ? t.warnings : t.warnings.filter((w) => /^Runs per test/.test(w)); // the rest is said by the line below
+    const notes = [...(info.level === 'not-comparable' ? [`**Not comparable:** ${why}. No better or worse verdict is given for this test.`] : info.level === 'qualified' ? [`**Conditions differ:** ${why}. Treat the change as indicative, not as proof.`] : []),
+      ...settingWarnings.map((w) => `**Settings differ:** ${w}; treat the change with caution.`), ...(t.missing ? [`Not tested in ${t.missing} of the ${labels.length} columns (shown as –).`] : []),
       ...(blind.length ? [`These runs vary too much to show changes smaller than ${blind.map((r) => `${fmt(r.id, r.detectable)} for ${r.metric}`).join(', ')}. A real change below that would still read "Within noise"; more runs per test narrow it.`] : [])];
     if (notes.length) out.push(notes.map((n) => `- ${n}`).join('\n') + '\n');
   }
@@ -254,13 +289,16 @@ export function buildCompareReport(q) {
     `- **Columns:** ${columns.map((c) => c.label).join(', ')}`, `- **Generated:** ${fmtDate(generatedAt, tz)} (${tz})`, `- **Report ID:** ${reportId}\n`];
 
   md.push('## 1. Summary\n');
-  const moves = cmp.tests.flatMap((t) => t.rows.filter((r) => r.id === 'lcp' && r.assessment !== 'Within noise').map((r) => ({ t, r }))).sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
+  const moves = cmp.tests.flatMap((t) => t.rows.filter((r) => r.id === 'lcp' && !['Within noise', 'Not comparable'].includes(r.assessment)).map((r) => ({ t, r }))).sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
   const lcpOf = (t) => t.rows.find((r) => r.id === 'lcp')?.assessment;
   const better = cmp.tests.filter((t) => lcpOf(t) === 'Better').length;
   const worse = cmp.tests.filter((t) => lcpOf(t) === 'Worse').length;
   const unsure = cmp.tests.filter((t) => lcpOf(t)?.endsWith('(low confidence)')).length;
+  const qualified = cmp.tests.filter((t) => lcpOf(t)?.endsWith('(conditions differ)')).length;
+  const incomparable = cmp.tests.filter((t) => t.comparability.level === 'not-comparable').length;
   md.push([
-    `- ${cmp.tests.length} test${cmp.tests.length === 1 ? '' : 's'} can be compared across columns. From the first to the last column, LCP got better in ${better}, worse in ${worse}, and stayed within noise in ${cmp.tests.length - better - worse - unsure}${unsure ? `; ${unsure} moved but with too few runs to be sure` : ''}.`,
+    `- ${cmp.tests.length} test${cmp.tests.length === 1 ? '' : 's'} can be compared across columns. From the first to the last column, LCP got better in ${better}, worse in ${worse}, and stayed within noise in ${cmp.tests.length - better - worse - unsure - qualified - incomparable}${unsure ? `; ${unsure} moved but with too few runs to be sure` : ''}.`,
+    ...(qualified || incomparable ? [`- ${[qualified && `${qualified} test${qualified === 1 ? '' : 's'} moved under different conditions (indicative only, not counted above)`, incomparable && `${incomparable} cannot be compared because the measurement itself differs`].filter(Boolean).join('; ')}.`] : []),
     ...moves.slice(0, 3).map(({ t, r }) => `- ${t.label}: LCP ${fmt('lcp', r.values.find((v) => v != null))} to ${fmt('lcp', [...r.values].reverse().find((v) => v != null))} (${fmtChange(r)}, ${r.assessment.toLowerCase()}).`),
     ...(cmp.tests.some((t) => t.warnings.length) ? ['- Some tests ran with different settings or versions in different columns; see the notes under those tests.'] : []),
   ].join('\n') + '\n');
@@ -365,7 +403,7 @@ export function buildReport(scope, id, q = {}) {
     findings.push(`${testLabel(g)}: LCP ${fmt('lcp', m.lcp.median)} (${ratingLabel[m.lcp.rating] || '–'}), TBT ${fmt('tbt', m.tbt.median)}, CLS ${fmt('cls', m.cls.median)}, score ${fmt('score', m.score.median)} (median of ${g.n} runs).`);
   }
   if (comp?.tests.length) {
-    const moves = comp.tests.map((t) => ({ t, r: t.rows.find((r) => r.id === 'lcp') })).filter((x) => x.r && x.r.assessment !== 'Within noise').sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
+    const moves = comp.tests.map((t) => ({ t, r: t.rows.find((r) => r.id === 'lcp') })).filter((x) => x.r && !['Within noise', 'Not comparable'].includes(x.r.assessment)).sort((a, b) => Math.abs(b.r.diff) - Math.abs(a.r.diff));
     const span = `${comp.columns[0].label} to ${comp.columns[comp.columns.length - 1].label}`;
     if (moves[0]) findings.push(`Biggest LCP change from ${span}: ${fmtChange(moves[0].r)} on ${moves[0].t.label} (${moves[0].r.assessment.toLowerCase()}).`);
     else findings.push(`No LCP change beyond normal run-to-run noise from ${span}.`);

@@ -2,7 +2,7 @@ import '../helpers/tmpdata.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { lineSplitter, fetchWithTimeout, sleep } from '../../src/util.js';
+import { lineSplitter, fetchWithTimeout, sleep, pageIdentity } from '../../src/util.js';
 
 test('lineSplitter: a line split across chunks arrives whole, whatever the chunk boundaries', () => {
   const text = 'time="x" level=warning msg="first"\nrunning (00m01.0s), 10/10 VUs, 5 complete\r\n\nlast line without a newline';
@@ -43,4 +43,13 @@ test('fetchWithTimeout: a server that never answers is reported as "Timed out af
   try {
     await assert.rejects(fetchWithTimeout(`http://127.0.0.1:${server.address().port}/`, {}, 300), /Timed out after 0s|Timed out after 1s/);
   } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('pageIdentity: the same page under a trailing slash, a query string or a fragment, a different page under another host or path', () => {
+  assert.equal(pageIdentity('https://a.test/page/'), 'https://a.test/page');
+  assert.equal(pageIdentity('https://a.test/page?utm=1#top'), 'https://a.test/page');
+  assert.equal(pageIdentity('https://a.test'), 'https://a.test/');
+  assert.notEqual(pageIdentity('https://a.test/'), pageIdentity('https://www.a.test/'));
+  assert.notEqual(pageIdentity('https://a.test/en'), pageIdentity('https://a.test/de'));
+  assert.equal(pageIdentity('not a url'), 'not a url');
 });

@@ -146,3 +146,15 @@ test('varianceComponents: separates variation between batches from variation bet
   const u = varianceComponents([[10, 11, 12, 13], [20, 21, NaN], [30, 31, 32]]);
   assert.ok(u.icc > 0.95 && u.k === 3 && u.n === 9, JSON.stringify(u));
 });
+
+test('labGroups flags a page whose final URL changed, and ignores query strings, fragments and a trailing slash', () => {
+  const finalsOf = (...urls) => urls.map((finalUrl) => lhRun({ env: { finalUrl } }));
+  const same = labGroups(finalsOf('https://a.test/page/', 'https://a.test/page?x=1#top', 'https://a.test/page'));
+  assert.ok(!same[0].flags.some((f) => /Final page changed/.test(f.text)));
+  const none = labGroups([lhRun(), lhRun(), lhRun()]); // no final URL recorded: nothing to compare
+  assert.ok(!none[0].flags.some((f) => /Final page changed/.test(f.text)));
+  const moved = labGroups(finalsOf('https://a.test/', 'https://www.a.test/', 'https://www.a.test/'));
+  const flag = moved[0].flags.find((f) => /Final page changed/.test(f.text));
+  assert.equal(flag.level, 'warn');
+  assert.match(flag.text, /https:\/\/a\.test\/ → https:\/\/www\.a\.test\//);
+});

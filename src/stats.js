@@ -1,4 +1,5 @@
 import { METRICS, FIELD_METRICS } from './presets.js';
+import { pageIdentity } from './util.js';
 
 export function quantile(sorted, q) {
   if (!sorted.length) return null;
@@ -167,7 +168,7 @@ export class GroupAccumulator {
     const k = groupKey(r);
     let g = this.groups.get(k);
     if (!g) {
-      g = { key: k, tool: r.tool, url: r.url, device: r.device, network: r.network, region: r.region, okN: 0, failedN: 0, batches: new Set(), vals: {}, bench: [], versions: new Set(), chromes: new Set() };
+      g = { key: k, tool: r.tool, url: r.url, device: r.device, network: r.network, region: r.region, okN: 0, failedN: 0, batches: new Set(), vals: {}, bench: [], versions: new Set(), chromes: new Set(), finals: new Set() };
       for (const id of METRIC_IDS) g.vals[id] = [];
       this.groups.set(k, g);
     }
@@ -180,6 +181,7 @@ export class GroupAccumulator {
     if (r.env?.lighthouseVersion) g.versions.add(r.env.lighthouseVersion);
     const c = r.env?.chromeVersion?.split('.')[0];
     if (c) g.chromes.add(c);
+    if (r.env?.finalUrl) g.finals.add(pageIdentity(r.env.finalUrl)); // where the page really ended up, after redirects
   }
   finish(settings = {}) { return finishGroups(this.groups, settings); }
 }
@@ -215,6 +217,8 @@ function finishGroups(groups, settings) {
     if (slowRuns) flags.push({ level: 'warn', text: `${slowRuns} run${slowRuns === 1 ? '' : 's'} with test machine speed more than 20% from the median (busy host)` });
     const chromes = [...g.chromes];
     if (chromes.length > 1) flags.push({ level: 'warn', text: `Mixed Chrome versions (${chromes.join(', ')}); results are not strictly comparable` });
+    const finals = [...g.finals];
+    if (finals.length > 1) flags.push({ level: 'warn', text: `Final page changed during this period (${finals.slice(0, 3).join(' → ')}); the trend may mix two different pages` });
     const outliers = (metrics.lcp.outliers || 0) + (metrics.tbt.outliers || 0);
     if (outliers) flags.push({ level: 'warn', text: `${outliers} outlier value${outliers === 1 ? '' : 's'} kept in the data (more than 2× the median)` });
     out.push({

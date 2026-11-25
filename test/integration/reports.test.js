@@ -67,3 +67,19 @@ test('bundle export → import round trip keeps every run', () => {
   const rep = buildReport('batch', r.id);
   assert.equal(rep.json.groups[0].n, 5);
 });
+
+test('a comparison under different conditions is flagged in the report and does not count towards the headline', () => {
+  const a = seedBatch([2000, 2010, 1990, 2005, 1995]), b = seedBatch([2600, 2610, 2590, 2605, 2595]);
+  assert.equal(buildCompareReport({ batches: `${a},${b}` }).verdict.label, 'Got worse', 'alike: an ordinary verdict');
+  run("UPDATE measurements SET env = json_set(env, '$.chromeVersion', '150.0.0.0') WHERE batch_id = ?", b);
+  const q = buildCompareReport({ batches: `${a},${b}` });
+  assert.equal(q.json.comparison.tests[0].comparability.level, 'qualified');
+  assert.match(q.markdown, /\*\*Conditions differ:\*\* Chrome major version differs \(141 vs 150\)/);
+  assert.equal(q.verdict.label, 'Mostly unchanged', 'a qualified row is not counted as worse');
+  run("UPDATE measurements SET env = json_set(env, '$.throttlingMethod', 'devtools') WHERE batch_id = ?", b);
+  run("UPDATE measurements SET env = json_set(env, '$.throttlingMethod', 'simulate') WHERE batch_id = ?", a);
+  const n = buildCompareReport({ batches: `${a},${b}` });
+  assert.match(n.markdown, /\*\*Not comparable:\*\*/);
+  assert.match(n.markdown, /\| Not comparable \|/);
+  assert.match(n.markdown, /cannot be compared/);
+});

@@ -24,6 +24,9 @@ export const parse = (s, fallback = null) => {
 /** The origin of a URL, or null when it is not one. */
 export const originOf = (u) => { try { return new URL(u).origin; } catch { return null; } };
 
+/** What makes two URLs the same page for comparison: origin and path, ignoring a trailing slash, the query string and the fragment. */
+export const pageIdentity = (u) => { try { const x = new URL(u); return x.origin + (x.pathname.replace(/\/+$/, '') || '/'); } catch { return u; } };
+
 /** host and path, for labels. */
 export const shortUrl = (u) => { try { const x = new URL(u); return x.host + (x.pathname === '/' ? '' : x.pathname); } catch { return u; } };
 

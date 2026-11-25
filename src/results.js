@@ -19,13 +19,13 @@ export function computeResults(db, q, settings, nowMs = Date.now()) {
   if (q.plan) { where.push('b.plan_id = ?'); args.push(Number(q.plan)); }
   // The three environment values are read inside SQLite, so the large env JSON never becomes a JS string.
   const sql = `SELECT m.batch_id, m.tool, m.url, m.device, m.network, m.region, m.ok, m.warmup, m.metrics,
-      CASE WHEN json_valid(m.env) THEN json_extract(m.env, '$.benchmarkIndex', '$.lighthouseVersion', '$.chromeVersion') END AS envx, b.created_at AS batch_at
+      CASE WHEN json_valid(m.env) THEN json_extract(m.env, '$.benchmarkIndex', '$.lighthouseVersion', '$.chromeVersion', '$.finalUrl') END AS envx, b.created_at AS batch_at
     FROM measurements m JOIN batches b ON b.id = m.batch_id WHERE ${where.join(' AND ')} ORDER BY m.id`;
   const acc = new GroupAccumulator(), trendBuilder = new TrendBuilder(CORE_METRICS);
   for (const r of db.prepare(sql).iterate(...args)) {
     const e = r.envx ? JSON.parse(r.envx) : [];
     const row = { batch_id: r.batch_id, tool: r.tool, url: r.url, device: r.device, network: r.network, region: r.region, ok: r.ok, warmup: r.warmup,
-      metrics: parse(r.metrics, {}) || {}, env: { benchmarkIndex: e[0], lighthouseVersion: e[1], chromeVersion: e[2] } };
+      metrics: parse(r.metrics, {}) || {}, env: { benchmarkIndex: e[0], lighthouseVersion: e[1], chromeVersion: e[2], finalUrl: e[3] } };
     acc.add(row);
     trendBuilder.add(row, r.batch_at);
   }

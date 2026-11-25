@@ -1,8 +1,8 @@
 import '../helpers/tmpdata.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { compareColumns, csvFromMeasurements } from '../../src/reports.js';
-import { lhRun, runsOf, column } from '../helpers/factory.js';
+import { compareColumns, csvFromMeasurements, comparability } from '../../src/reports.js';
+import { lhRun, runsOf, column, batchRow } from '../helpers/factory.js';
 
 const S = { unstableCvPct: 10 };
 const row = (cmp, key, id) => cmp.tests.find((t) => t.key.includes(key)).rows.find((r) => r.id === id);
@@ -75,4 +75,58 @@ test('compare: a noisy test says how big a change it could have shown', () => {
   const lcp = row(cmp, 'a.test', 'lcp');
   assert.equal(lcp.assessment, 'Within noise');
   assert.ok(lcp.detectable > 150, String(lcp.detectable));
+});
+
+// ---- the comparability contract: a change is only called better or worse when the two columns were measured alike ----
+const LCP_BASE = [2000, 2010, 1990, 2005, 1995], LCP_WORSE = [2600, 2610, 2590, 2605, 2595];
+const pair = (envA = {}, envB = {}, opts = {}) => {
+  const a = column('#1', runsOf(LCP_BASE, 'lcp', { batch: 1, env: envA }), opts.a), b = column('#2', runsOf(LCP_WORSE, 'lcp', { batch: 2, env: envB }), opts.b);
+  return compareColumns([a, b], S).tests[0];
+};
+const lcpRow = (t) => t.rows.find((r) => r.id === 'lcp');
+
+test('comparable: measured alike, an ordinary verdict', () => {
+  const t = pair();
+  assert.deepEqual([t.comparability.level, lcpRow(t).assessment], ['comparable', 'Worse']);
+});
+
+test('qualified: a different Chrome major keeps the direction but says the conditions differ', () => {
+  const t = pair({ chromeVersion: '140.0.0.1' }, { chromeVersion: '141.0.0.1' });
+  assert.equal(t.comparability.level, 'qualified');
+  assert.match(t.comparability.reasons.join(' '), /Chrome major version differs \(140 vs 141\)/);
+  assert.equal(lcpRow(t).assessment, 'Worse (conditions differ)');
+});
+
+test('qualified: a minor Lighthouse version, a warm-up on in one column only, a machine 20% faster or slower, another final page', () => {
+  assert.equal(pair({ lighthouseVersion: '13.5.0' }, { lighthouseVersion: '13.6.0' }).comparability.level, 'qualified');
+  const off = { config: { plan: { runs: 5, method: 'simulate', warmup: false } } };
+  assert.match(pair({}, {}, { b: { batches: [batchRow(2, off)] } }).comparability.reasons.join(' '), /warm-up/);
+  assert.match(pair({ benchmarkIndex: 2000 }, { benchmarkIndex: 1400 }).comparability.reasons.join(' '), /machine speed differs by 30%/);
+  assert.equal(pair({ benchmarkIndex: 2000 }, { benchmarkIndex: 1700 }).comparability.level, 'comparable'); // 15%: within normal drift
+  const moved = pair({ finalUrl: 'https://a.test/' }, { finalUrl: 'https://www.a.test/en' });
+  assert.equal(moved.comparability.level, 'qualified');
+  assert.match(moved.comparability.reasons.join(' '), /ended at a different address/);
+});
+
+test('not comparable: other emulation or throttling values, another throttling method, another Lighthouse major: no better or worse at all', () => {
+  for (const [a, b, why] of [
+    [{ throttling: { cpuSlowdownMultiplier: 4 } }, { throttling: { cpuSlowdownMultiplier: 6 } }, /emulation or network throttling values differ/],
+    [{ throttlingMethod: 'simulate' }, { throttlingMethod: 'devtools' }, /throttling method differs \(simulate vs devtools\)/],
+    [{ lighthouseVersion: '12.8.0' }, { lighthouseVersion: '13.5.0' }, /Lighthouse major version differs \(12 vs 13\)/],
+  ]) {
+    const t = pair(a, b);
+    assert.equal(t.comparability.level, 'not-comparable');
+    assert.match(t.comparability.reasons.join(' '), why);
+    assert.ok(t.rows.length && t.rows.every((r) => r.assessment === 'Not comparable' && r.confident === false), t.rows.map((r) => r.assessment).join());
+  }
+});
+
+test('comparability(): the not-comparable reasons come first, and a column with no recorded value never differs', () => {
+  const sig = (o) => ({ versions: '13.5.0', lhMajor: '13', chrome: '141', emulation: 'E', method: 'simulate', warmup: 'on', speed: 2000, final: 'https://a.test/', ...o });
+  assert.deepEqual(comparability(sig(), sig()), { level: 'comparable', reasons: [] });
+  const both = comparability(sig(), sig({ chrome: '142', method: 'devtools' }));
+  assert.equal(both.level, 'not-comparable');
+  assert.match(both.reasons[0], /throttling method/);
+  assert.match(both.reasons[1], /Chrome/);
+  assert.equal(comparability(sig(), sig({ final: '', method: '', speed: null })).level, 'comparable');
 });
