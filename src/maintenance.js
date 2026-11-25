@@ -44,16 +44,18 @@ async function backupIfDue() {
 export async function retention() {
   const s = getSettings();
   const cutoff = new Date(Date.now() - s.retentionDays * 86400e3).toISOString();
-  const dirs = fs.readdirSync(DIRS.artifacts).filter((n) => /^\d+$/.test(n));
+  const dirs = (await fs.promises.readdir(DIRS.artifacts)).filter((n) => /^\d+$/.test(n));
   const finishedAt = db.prepare('SELECT finished_at FROM batches WHERE id = ?');
   // The raw files of batches that belong to a phase are the evidence behind a baseline: they are not expired with the rest.
   const inPhase = new Set(all('SELECT DISTINCT batch_id FROM phase_batches').map((r) => r.batch_id));
   let removed = 0, sliceStart = performance.now();
   for (let i = 0; i < dirs.length; i++) {
-    // Yield by time, not by count: on a slow disk (or with a virus scanner watching the folder) 200 synchronous removals took 450 ms.
+    // Yield by time, not by count, and remove folders asynchronously: on a slow disk (or with a virus scanner watching the
+    // folder) a synchronous removal can block for hundreds of milliseconds, and the whole server waits with it.
     if (performance.now() - sliceStart > 15) { await yieldToServer(); sliceStart = performance.now(); }
     const b = finishedAt.get(Number(dirs[i]));
-    if (b?.finished_at && b.finished_at < cutoff && !inPhase.has(Number(dirs[i])) && safeRmSync(path.join(DIRS.artifacts, dirs[i]))) removed++;
+    if (b?.finished_at && b.finished_at < cutoff && !inPhase.has(Number(dirs[i]))
+      && await fs.promises.rm(path.join(DIRS.artifacts, dirs[i]), { recursive: true, force: true }).then(() => true, () => false)) removed++;
   }
   if (removed) log(null, 'info', `Retention: removed raw files for ${removed} batches older than ${s.retentionDays} days (metrics kept; batches in a phase keep theirs)`);
   run('DELETE FROM logs WHERE ts < ?', new Date(Date.now() - s.logRetentionDays * 86400e3).toISOString());
