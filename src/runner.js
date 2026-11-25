@@ -11,7 +11,7 @@ import { cleanupOrphans } from './tools/procs.js';
 import { runPsi, getCrux } from './tools/google.js';
 import { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult } from './tools/k6.js';
 import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
-import { safeRmSync, fetchWithTimeout } from './util.js';
+import { safeRmSync, fetchWithTimeout, shortUrl, originOf } from './util.js';
 import { crawl } from './tools/crawl.js';
 import { probeUrl } from './tools/probe.js';
 
@@ -186,7 +186,6 @@ function writeArtifact(batchId, name, data) {
   fs.writeFileSync(file, zlib.gzipSync(JSON.stringify(data)));
   return path.relative(DATA_DIR, file);
 }
-const shortUrl = (u) => { try { const x = new URL(u); return x.host + (x.pathname === '/' ? '' : x.pathname); } catch { return u; } };
 
 // ---------- the batch ----------
 async function runBatch(b) {
@@ -423,7 +422,7 @@ async function runBatch(b) {
         if (stopIfCancelled()) break;
         if (!pending(st)) continue;
         if (lowDisk()) break;
-        const origin = originOf(st.url);
+        const origin = originOf(st.url) ?? st.url;
         if (down.has(origin)) { skip(st, down.get(origin)); continue; }
         if (tripped) { skip(st, tripped); continue; }
         const r = await runLighthouseStep(id, st, plan, s, L, streak);
@@ -468,14 +467,13 @@ async function runBatch(b) {
   return finishBatch(id);
 }
 
-const originOf = (u) => { try { return new URL(u).origin; } catch { return u; } };
 
 /**
  * Runs every run of one test. Resolves { down } when the host stopped answering, so the caller can skip its other pages,
  * or { tripped } when Lighthouse itself keeps failing: 4 failures in a row (the retry policy exhausted twice) while the
  * page answered, spread over at least 2 pages, so one page Lighthouse cannot audit never costs its neighbours.
  */
-async function runLighthouseStep(id, st, plan, s, L, streak = { n: 0, steps: new Set(), lastError: null }) {
+async function runLighthouseStep(id, st, plan, s, L, streak) {
   const total = plan.runs + (plan.warmup ? 1 : 0);
   markStep(st.id, 'running', { runs_total: total });
   let okRuns = 0, failedRuns = 0, down = null, tripped = null;

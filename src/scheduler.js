@@ -1,17 +1,6 @@
 import { all, get, run, now, parse, log, getSettings } from './db.js';
 import { queuePlan, queueLoad, activeBatchFor } from './runner.js';
-
-const fmtCache = new Map();
-function partsIn(ts, timeZone) {
-  let f = fmtCache.get(timeZone);
-  if (!f) {
-    f = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' });
-    fmtCache.set(timeZone, f);
-  }
-  const p = Object.fromEntries(f.formatToParts(new Date(ts)).map((x) => [x.type, x.value]));
-  const dow = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday);
-  return { date: `${p.year}-${p.month}-${p.day}`, hh: p.hour, mm: p.minute, dow, minuteOfDay: Number(p.hour) * 60 + Number(p.minute) };
-}
+import { partsIn } from './util.js';
 
 /** Returns a slot ID if this plan should run in the minute starting at `ts`, else null. */
 export function slotFor(planId, sched, ts) {

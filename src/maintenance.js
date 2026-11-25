@@ -3,6 +3,7 @@ import path from 'node:path';
 import { backup as sqliteBackup } from 'node:sqlite';
 import { db, get, run, tx, now, log, getSettings, freeDiskMB, DIRS, DATA_DIR, DB_PATH } from './db.js';
 import { safeRmSync } from './util.js';
+import { FINAL_STATUSES } from './presets.js';
 
 const yieldToServer = () => new Promise((r) => setImmediate(r));
 
@@ -45,9 +46,10 @@ async function retention() {
   const cutoff = new Date(Date.now() - s.retentionDays * 86400e3).toISOString();
   const dirs = fs.readdirSync(DIRS.artifacts).filter((n) => /^\d+$/.test(n));
   const finishedAt = db.prepare('SELECT finished_at FROM batches WHERE id = ?');
-  let removed = 0;
+  let removed = 0, sliceStart = performance.now();
   for (let i = 0; i < dirs.length; i++) {
-    if (i % 200 === 0) await yieldToServer();
+    // Yield by time, not by count: on a slow disk (or with a virus scanner watching the folder) 200 synchronous removals took 450 ms.
+    if (performance.now() - sliceStart > 15) { await yieldToServer(); sliceStart = performance.now(); }
     const b = finishedAt.get(Number(dirs[i]));
     if (b?.finished_at && b.finished_at < cutoff && safeRmSync(path.join(DIRS.artifacts, dirs[i]))) removed++;
   }
@@ -96,8 +98,6 @@ export function storageInfo() {
 
 // An imported batch is a finished record. It must never land in a state the runner acts on
 // ('queued' would be executed, 'running' would show as live), so statuses are whitelisted.
-const FINAL_BATCH = ['done', 'partial', 'failed', 'interrupted', 'cancelled', 'skipped'];
-const FINAL_STEP = ['done', 'partial', 'failed', 'interrupted', 'cancelled', 'skipped'];
 const MAX_ROWS = 100000;
 const str = (v, max = 2000) => (v == null ? null : String(v).slice(0, max));
 const intOr = (v, d = 0) => (Number.isInteger(v) ? v : d);
@@ -118,14 +118,14 @@ export function importBundle(bundle) {
     const exists = get('SELECT id FROM batches WHERE slot_id = ?', slot);
     if (exists) return { id: exists.id, duplicate: true };
     const r = run(`INSERT INTO batches(name, kind, trigger, slot_id, status, config, env, error, source, created_at, started_at, finished_at)
-      VALUES (?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, `${str(b.name, 80) || 'Remote agent'} (imported)`, b.kind || 'audit', slot, FINAL_BATCH.includes(b.status) ? b.status : 'failed',
+      VALUES (?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, `${str(b.name, 80) || 'Remote agent'} (imported)`, b.kind || 'audit', slot, FINAL_STATUSES.includes(b.status) ? b.status : 'failed',
       JSON.stringify(b.config || {}), JSON.stringify(b.env || {}), str(b.error, 500), str(bundle.bundleId, 200), ts(b.created_at) || now(), ts(b.started_at), ts(b.finished_at) || now());
     const batchId = Number(r.lastInsertRowid);
     const stepMap = new Map();
     for (const st of bundle.steps) {
       const sr = run(`INSERT INTO steps(batch_id, seq, tool, label, url, device, network, region, status, runs_total, runs_done, runs_failed, reason, started_at, finished_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, batchId, intOr(st.seq), str(st.tool, 20) || 'unknown', str(st.label, 300) || '', str(st.url), str(st.device, 60), str(st.network, 60), str(st.region, 60),
-        FINAL_STEP.includes(st.status) ? st.status : 'failed', intOr(st.runs_total), intOr(st.runs_done), intOr(st.runs_failed), str(st.reason, 500), ts(st.started_at), ts(st.finished_at));
+        FINAL_STATUSES.includes(st.status) ? st.status : 'failed', intOr(st.runs_total), intOr(st.runs_done), intOr(st.runs_failed), str(st.reason, 500), ts(st.started_at), ts(st.finished_at));
       stepMap.set(st.id, Number(sr.lastInsertRowid));
     }
     for (const m of bundle.measurements) {

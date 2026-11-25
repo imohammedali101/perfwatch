@@ -462,7 +462,6 @@ page(/^\/plans\/(new|\d+)$/, async (id, q) => {
   const P = S.presets;
   const groups = ['Phone', 'Tablet', 'Desktop'];
   const kbps = (k) => (k >= 1000 ? `${(k / 1000).toFixed(k >= 10000 ? 0 : 1)} Mbps` : `${Math.round(k)} Kbps`);
-  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   view.innerHTML = `<div class="page-head"><div><h1>${isNew ? 'New plan' : esc(plan.name)}</h1><p>Every combination of page, device, network and region becomes one test, run the number of times you choose.</p></div></div>
   <form class="panel" id="plan-form" novalidate>
     <div class="fields"><div class="field" style="grid-column:1/-1"><label for="name">Plan name</label><input type="text" id="name" value="${esc(plan.name)}" placeholder="Home and checkout, mobile"></div></div>

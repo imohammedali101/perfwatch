@@ -2,7 +2,7 @@ import '../helpers/tmpdata.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizePlan, normalizeSchedule, normalizeCrawl, describeSchedule, validTimezone, scheduleFit } from '../../src/plans.js';
-import { isAllowedHost, validUrl } from '../../src/util.js';
+import { validUrl } from '../../src/util.js';
 
 const S = { regions: [{ id: 'eu' }], defaultTimezone: 'UTC' };
 const ok = { urls: ['https://a.test/'], devices: ['moto-g-power'], networks: ['slow-4g'], runs: 5 };
@@ -66,9 +66,6 @@ test('normalizeSchedule and describeSchedule', () => {
 test('url helpers', () => {
   assert.equal(validUrl('https://a.test/x'), true);
   assert.equal(validUrl('file:///etc/passwd'), false);
-  assert.equal(isAllowedHost('https://sub.a.test/', ['*.a.test']), true);
-  assert.equal(isAllowedHost('https://a.test.evil/', ['a.test']), false);
-  assert.equal(isAllowedHost('https://evila.test/', ['*.a.test']), false);
 });
 
 test('a schedule with every weekday unticked is an error; all seven days are stored as "every day"', () => {

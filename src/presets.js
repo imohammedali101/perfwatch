@@ -72,3 +72,7 @@ export const K6_TYPES = {
 };
 
 export function estimateRunSeconds(method) { return method === 'devtools' ? 45 : 25; }
+
+// Statuses a batch or step can end in, and the ones that count as a problem in reports and on the dashboard.
+export const FINAL_STATUSES = ['done', 'partial', 'failed', 'interrupted', 'cancelled', 'skipped'];
+export const PROBLEM_STEPS = ['failed', 'skipped', 'interrupted', 'cancelled'];

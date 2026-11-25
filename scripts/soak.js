@@ -133,7 +133,6 @@ const backupTimes = []; let backup;
 for (let i = 0; i < 3; i++) { const t1 = performance.now(); backup = await srv.api('POST', '/api/backup', {}); backupTimes.push(performance.now() - t1); }
 const backupMs = [...backupTimes].sort((a, b) => a - b)[1];
 const recent = (await srv.api('GET', '/api/batches?limit=500')).json.filter((b) => b.started_at && b.finished_at && ['done', 'partial'].includes(b.status));
-const dashEnd = dash ? await dash.metrics() : null;
 if (browser) await browser.close();
 await srv.stop();
 await site.close();

@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, errorStats, sqlStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
-import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS } from './presets.js';
+import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS, PROBLEM_STEPS } from './presets.js';
 import { normalizePlan, normalizeSchedule, describeSchedule, scheduleFit, INTERVALS, validTimezone } from './plans.js';
 import { normalizeProfile, buildPlan } from './tools/k6.js';
 import { queuePlan, queueLoad, activeBatchFor, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
@@ -33,6 +33,7 @@ process.on('unhandledRejection', (e) => log(null, 'error', `Unexpected async err
 const TOKEN_FILE = path.join(DATA_DIR, 'access-token');
 if (!fs.existsSync(TOKEN_FILE)) fs.writeFileSync(TOKEN_FILE, crypto.randomBytes(24).toString('hex'), { mode: 0o600 });
 const TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+const SESSION_COOKIE = `pw_token=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`;
 const tokenOk = (t) => { if (!t) return false; const a = Buffer.from(String(t)), b = Buffer.from(TOKEN); return a.length === b.length && crypto.timingSafeEqual(a, b); };
 const cookieToken = (req) => (req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).find(([k]) => k === 'pw_token')?.[1];
 
@@ -44,8 +45,7 @@ const SEC_HEADERS = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', ...SEC_HEADERS, ...extra });
-  res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
+  sendRaw(res, status, type.startsWith('application/json') ? JSON.stringify(body) : body, type, extra);
 }
 /** A body that is already text (a downloaded JSON report): sent as it is, not encoded a second time. */
 function sendRaw(res, status, text, type, extra = {}) {
@@ -82,7 +82,6 @@ function profileOut(p, s) {
 }
 // A batch row without its large JSON columns (config, env, progress): lists and the status poll never show them.
 const BATCH_COLS = 'id, plan_id, profile_id, name, kind, trigger, status, error, source, created_at, started_at, finished_at';
-const PROBLEM_STEPS = new Set(['failed', 'skipped', 'interrupted', 'cancelled']);
 /** Summaries of several batches with two queries in total (steps and phases), not two per batch. */
 function batchSummaries(rows) {
   if (!rows.length) return [];
@@ -95,7 +94,7 @@ function batchSummaries(rows) {
     return {
       id: b.id, name: b.name, kind: b.kind, trigger: b.trigger, status: b.status, error: b.error, plan_id: b.plan_id, profile_id: b.profile_id,
       created_at: b.created_at, started_at: b.started_at, finished_at: b.finished_at, source: b.source,
-      steps: { total: st.length, done: st.filter((x) => x.status === 'done').length, problems: st.filter((x) => PROBLEM_STEPS.has(x.status)).length },
+      steps: { total: st.length, done: st.filter((x) => x.status === 'done').length, problems: st.filter((x) => PROBLEM_STEPS.includes(x.status)).length },
       runs: { ok: runs.reduce((a, x) => a + (x.runs_done || 0), 0), failed: runs.reduce((a, x) => a + (x.runs_failed || 0), 0) },
       phases: (phases.get(b.id) || []).map(({ id, name }) => ({ id, name })),
     };
@@ -219,25 +218,33 @@ route('PUT', '/api/settings', ({ body }) => { saveSettings(cleanSettings(body));
 route('POST', '/api/backup', async () => ({ file: await backupNow(), storage: storageInfo() }));
 
 route('GET', '/api/plans', () => { const s = getSettings(); return all('SELECT * FROM plans ORDER BY id').map((p) => planOut(p, s)); });
+/** Normalises a plan and its schedule: the same errors and warnings whether it is being checked or saved. */
+function checkPlan(body, s) {
+  const p = normalizePlan(body.config || {}, s, k6SecondsFor(body.config, s));
+  const sc = normalizeSchedule(body.schedule || {}, s);
+  return { p, sc, errors: [...p.errors, ...sc.errors], warnings: [...p.warnings, scheduleFit(p.estMin, sc.schedule)].filter(Boolean) };
+}
+/** The same for a load test. */
+function checkProfile(body, s) {
+  const profile = normalizeProfile(body.profile || {});
+  const { errors, plan } = buildPlan(profile, s);
+  const sc = normalizeSchedule(body.schedule || {}, s);
+  return { profile, plan, sc, errors: [...errors, ...sc.errors], warnings: [scheduleFit(Math.ceil(plan.seconds / 60), sc.schedule)].filter(Boolean) };
+}
 const savePlan = (body, id) => {
   const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
   if (!name) throw bad('Give the plan a name.');
-  const p = normalizePlan(body.config || {}, s, k6SecondsFor(body.config, s));
-  const sc = normalizeSchedule(body.schedule || {}, s);
-  const errors = [...p.errors, ...sc.errors];
+  const { p, sc, errors, warnings } = checkPlan(body, s);
   if (p.config.k6ProfileId && !get('SELECT 1 FROM k6_profiles WHERE id = ?', p.config.k6ProfileId)) errors.push('The selected load test profile no longer exists.');
   if (errors.length) throw bad(errors[0], errors);
-  const warnings = [...p.warnings, scheduleFit(p.estMin, sc.schedule)].filter(Boolean);
   if (id) run('UPDATE plans SET name = ?, config = ?, schedule = ?, enabled = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), id);
   else id = Number(run('INSERT INTO plans(name, config, schedule, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), now()).lastInsertRowid);
   return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id), s), warnings };
 };
 route('POST', '/api/plans/validate', ({ body }) => {
-  const s = getSettings();
-  const p = normalizePlan(body.config || {}, s, k6SecondsFor(body.config, s));
-  const sc = normalizeSchedule(body.schedule || {}, s);
-  return { errors: [...p.errors, ...sc.errors], warnings: [...p.warnings, scheduleFit(p.estMin, sc.schedule)].filter(Boolean), totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) };
+  const { p, sc, errors, warnings } = checkPlan(body, getSettings());
+  return { errors, warnings, totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) };
 });
 route('POST', '/api/plans', ({ body }) => savePlan(body));
 route('PUT', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); return savePlan(body, id); });
@@ -251,19 +258,15 @@ const saveProfile = (body, id) => {
   const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
   if (!name) throw bad('Give the load test a name.');
-  const profile = normalizeProfile(body.profile || {});
-  const sc = normalizeSchedule(body.schedule || {}, s);
-  const errors = [...buildPlan(profile, s).errors, ...sc.errors];
+  const { profile, sc, errors } = checkProfile(body, s);
   if (errors.length) throw bad(errors[0], errors);
   if (id) run('UPDATE k6_profiles SET name = ?, config = ?, schedule = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(profile), JSON.stringify(sc.schedule), now(), id);
   else id = Number(run('INSERT INTO k6_profiles(name, config, schedule, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', name, JSON.stringify(profile), JSON.stringify(sc.schedule), now(), now()).lastInsertRowid);
   return profileOut(get('SELECT * FROM k6_profiles WHERE id = ?', id), s);
 };
 route('POST', '/api/k6profiles/validate', ({ body }) => {
-  const s = getSettings();
-  const { errors, plan } = buildPlan(normalizeProfile(body.profile || {}), s);
-  const sc = normalizeSchedule(body.schedule || {}, s);
-  return { errors: [...errors, ...sc.errors], warnings: [scheduleFit(Math.ceil(plan.seconds / 60), sc.schedule)].filter(Boolean), summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps }, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun('k6:0', sc.schedule) };
+  const { plan, sc, errors, warnings } = checkProfile(body, getSettings());
+  return { errors, warnings, summary: { seconds: plan.seconds, peakVUs: plan.peakVUs, peakRps: plan.peakRps }, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun('k6:0', sc.schedule) };
 });
 route('POST', '/api/k6profiles', ({ body }) => saveProfile(body));
 route('PUT', '/api/k6profiles/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM k6_profiles WHERE id = ?', id)) throw new HttpError(404, 'Load test profile not found'); return saveProfile(body, id); });
@@ -396,13 +399,13 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/login' && req.method === 'POST') {
       const body = await readBody(req, 4096);
       if (!tokenOk(body.token)) { await new Promise((r) => setTimeout(r, 600)); return send(res, 401, { error: 'That access token is not correct.' }); }
-      return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': `pw_token=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000` });
+      return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': SESSION_COOKIE });
     }
     const authed = tokenOk(cookieToken(req)) || tokenOk((req.headers.authorization || '').replace(/^Bearer /, ''));
     if (!authed) {
       if (p.startsWith('/api/')) return send(res, 401, { error: 'Sign in required' });
       if (url.searchParams.get('token') && tokenOk(url.searchParams.get('token'))) {
-        res.writeHead(302, { Location: '/', 'Set-Cookie': `pw_token=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000` });
+        res.writeHead(302, { Location: '/', 'Set-Cookie': SESSION_COOKIE });
         return res.end();
       }
       res.writeHead(302, { Location: '/login' }); return res.end();

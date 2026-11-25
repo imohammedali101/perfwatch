@@ -2,24 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { all, get, parse, getSettings, DATA_DIR } from './db.js';
-import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES } from './presets.js';
-import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange } from './stats.js';
+import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES, PROBLEM_STEPS } from './presets.js';
+import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange, groupKey } from './stats.js';
 import { probeFlags } from './tools/probe.js';
+import { shortUrl as short, partsIn } from './util.js';
 
-const DONE = ['done', 'partial'];
 export const deviceLabel = (id) => DEVICES[id]?.label || (id?.startsWith('psi-') ? `PSI ${id.slice(4)}` : id);
 export const networkLabel = (id) => NETWORKS[id]?.label || id;
-const short = (u) => { try { const x = new URL(u); return x.host + (x.pathname === '/' ? '' : x.pathname); } catch { return u; } };
 const esc = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
-const dateFormats = new Map();
 function fmtDate(iso, tz) {
   if (!iso) return '–';
-  try {
-    if (!dateFormats.has(tz)) dateFormats.set(tz, new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
-    const p = Object.fromEntries(dateFormats.get(tz).formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
-    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
-  } catch { return iso; }
+  try { const p = partsIn(iso, tz); return `${p.date} ${p.hh}:${p.mm}`; } catch { return iso; }
 }
 
 function table(headers, rows) {
@@ -129,7 +123,7 @@ function okRunsByKey(col) {
     col._byKey = new Map();
     for (const m of col.data.measurements) {
       if (!m.ok || m.warmup) continue;
-      const k = groupKeyOf(m);
+      const k = groupKey(m);
       if (!col._byKey.has(k)) col._byKey.set(k, []);
       col._byKey.get(k).push(m);
     }
@@ -146,7 +140,6 @@ const configSig = (col, key) => {
     cfgs: uniqJoin(col.data.batches.filter((b) => inBatches.has(b.id)).map((b) => `${b.config?.plan?.runs}|${b.config?.plan?.method}`)),
   };
 };
-const groupKeyOf = (m) => [m.tool, m.url, m.device, m.network, m.region].join('|');
 
 /**
  * Samples behind one column's value for a test and metric. Batch columns use the raw runs.
@@ -327,7 +320,7 @@ const testLabel = (g) => `${short(g.url)}, ${deviceLabel(g.device)}, ${networkLa
 function readArtifact(rel) {
   if (!rel) return null;
   const file = path.join(DATA_DIR, rel);
-  if (!file.startsWith(DATA_DIR) || !fs.existsSync(file)) return null;
+  if (!file.startsWith(DATA_DIR)) return null; // a missing file is caught below
   try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString()); } catch { return null; }
 }
 
@@ -381,7 +374,7 @@ export function buildReport(scope, id, q = {}) {
   for (const l of loads.slice(-1)) if (l.metrics.breakpoint) findings.push(`Breakpoint test: ${breakpointText(l.metrics.breakpoint, l.metrics.profile, l.metrics.peakJourneysPerSec)}`);
   for (const l of loads.slice(-1)) findings.push(`Load test (${K6_TYPES[l.metrics.type]?.label || l.metrics.type}, peak ${l.metrics.peakVUs} users): p95 ${Math.round(l.metrics.latency.p95)} ms, error rate ${pct(l.metrics.errorRate, 2)}, thresholds ${l.metrics.thresholdsPassed ? 'passed' : 'failed'}.`);
   for (const p of probes) for (const f of probeFlags(p.metrics).filter((x) => x.level === 'bad')) findings.push(`Network path, ${short(p.url)}: ${f.text}.`);
-  const problemSteps = data.steps.filter((x) => ['failed', 'skipped', 'interrupted', 'cancelled'].includes(x.status));
+  const problemSteps = data.steps.filter((x) => PROBLEM_STEPS.includes(x.status));
   if (problemSteps.length) findings.push(`${problemSteps.length} step${problemSteps.length === 1 ? '' : 's'} failed or were skipped (see section 5).`);
   md.push(findings.length ? findings.map((f) => `- ${f}`).join('\n') + '\n' : '_No results in this scope yet._\n');
 
@@ -421,7 +414,7 @@ export function buildReport(scope, id, q = {}) {
   if (labLh.length > MAX_ISSUE_TESTS) md.push(`Improvement opportunities are listed for the ${MAX_ISSUE_TESTS} tests with the slowest LCP. The raw files of every run are kept for the others.
 `);
   const latestRun = new Map(); // test key → its latest successful run
-  for (const m of data.measurements) if (m.tool === 'lighthouse' && m.ok && !m.warmup) latestRun.set(groupKeyOf(m), m);
+  for (const m of data.measurements) if (m.tool === 'lighthouse' && m.ok && !m.warmup) latestRun.set(groupKey(m), m);
   for (const g of labLh) {
     md.push(`#### ${testLabel(g)}\n`);
     md.push(table(head, metricRows(g, [...CORE_METRICS, 'tti', 'bytes', 'requests'])));
@@ -570,7 +563,6 @@ export function buildCsv(scope, id, q = {}) {
   return csvFromMeasurements(collect(scope, id, q).measurements);
 }
 export function csvFromMeasurements(measurements) {
-  const data = { measurements };
   const cell = (x) => {
     let v = x == null ? '' : String(x);
     // Spreadsheets run cells starting with = + - @ (or tab/CR) as formulas; crawled URLs and error text are untrusted.
@@ -578,7 +570,7 @@ export function csvFromMeasurements(measurements) {
     return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
   };
   const lines = [CSV_COLS.join(',')];
-  for (const m of data.measurements) {
+  for (const m of measurements) {
     const k = m.metrics || {};
     lines.push([m.id, m.batch_id, m.created_at, m.tool, m.url, m.device, m.network, m.region, m.run_index, m.warmup, m.ok, k.score, k.fcp, k.lcp, k.tbt, k.cls, k.si, k.tti, k.ttfb, k.bytes, k.requests,
       m.env?.benchmarkIndex, m.env?.lighthouseVersion, m.tool === 'k6' ? k.rps : '', m.tool === 'k6' ? k.latency?.p95 : '', m.tool === 'k6' ? k.errorRate : '', m.error].map(cell).join(','));

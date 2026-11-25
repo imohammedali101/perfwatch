@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMainThread } from 'node:worker_threads';
+import { parse } from './util.js';
+export { parse };
 
 // A worker thread (large reports) only reads: it opens its own read-only connection and leaves the folders, the schema and
 // the migrations to the main thread, which has always run before it.
@@ -181,13 +183,8 @@ export function tx(fn) {
 }
 
 export const now = () => new Date().toISOString();
-export const parse = (s, fallback = null) => {
-  if (s == null) return fallback;
-  try { return JSON.parse(s); } catch { return fallback; }
-};
 
 export function getMeta(key) { return get('SELECT value FROM meta WHERE key = ?', key)?.value ?? null; }
-export function setMeta(key, value) { run('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, String(value)); }
 
 // ---------- settings ----------
 export const DEFAULT_SETTINGS = {

@@ -16,7 +16,7 @@ async function runAgent() {
   if (!planFile) throw new Error('Pass --plan <file.json>');
   // A throwaway data folder keeps the agent fully separate from any real install.
   process.env.PERFWATCH_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'perfwatch-agent-'));
-  const { saveSettings, writeLocalConfig, LOCAL_KEYS, run, now } = await import('./db.js');
+  const { saveSettings, writeLocalConfig, getSettings, LOCAL_KEYS, run, now } = await import('./db.js');
   const { normalizePlan, normalizeSchedule } = await import('./plans.js');
   const { queuePlan, runBatchById } = await import('./runner.js');
   const { exportBundle } = await import('./reports.js');
@@ -26,7 +26,6 @@ async function runAgent() {
   saveSettings(settings);
   const local = Object.fromEntries(Object.entries(settings).filter(([k]) => LOCAL_KEYS.includes(k)));
   if (Object.keys(local).length) writeLocalConfig(local);
-  const { getSettings } = await import('./db.js');
   const s = getSettings();
   // Remote agents test their own location only. PSI, CrUX, VPN and k6 run from the main install.
   const p = normalizePlan({ ...input, regions: ['local'], regionLabel: region, psi: { enabled: false }, crux: { enabled: false }, k6ProfileId: null }, s);

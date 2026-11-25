@@ -302,7 +302,6 @@ export async function runK6({ plan, k6Path, workDir, control = {}, onProgress = 
       setTimeout(() => { if (!done) killTree(child.pid); }, asked || process.platform !== 'win32' ? 20000 : 0);
     }
     control.kill = () => stop('Stopped by user');
-    if (stopEarly) stop('Stopped by user');
 
     const handleLine = (line) => {
       const l = line.trim();

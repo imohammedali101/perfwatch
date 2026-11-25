@@ -5,10 +5,7 @@
 // Rows stream past and only the numbers the statistics need are kept (see GroupAccumulator, TrendBuilder).
 import { GroupAccumulator, TrendBuilder, fieldRecords, verdict } from './stats.js';
 import { CORE_METRICS } from './presets.js';
-
-const parse = (s, fallback = null) => { if (s == null) return fallback; try { return JSON.parse(s); } catch { return fallback; } };
-
-const originOf = (u) => { try { return new URL(u).origin; } catch { return null; } };
+import { parse, originOf } from './util.js';
 
 /** @param db a node:sqlite DatabaseSync. @param q the request's query (days, tool, url, device, network, region, site, plan). */
 export function computeResults(db, q, settings, nowMs = Date.now()) {

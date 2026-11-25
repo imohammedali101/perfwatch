@@ -98,7 +98,6 @@ main:focus { outline: none; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 26px; }
 .page-head p { margin: 6px 0 0; color: var(--ink-2); max-width: 64ch; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.stack { display: flex; flex-direction: column; gap: 16px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 .spacer { flex: 1; }
 
@@ -231,8 +230,6 @@ table.tests td:first-child { min-width: 280px; }
 .journey-row label { font-size: 0.8rem; color: var(--ink-2); font-weight: 400; margin-bottom: 3px; }
 .journey-row details { grid-column: 1 / -1; font-size: 0.88rem; }
 .journey-row summary { cursor: pointer; color: var(--ink-2); }
-.region-row { display: grid; grid-template-columns: 0.8fr 0.9fr 0.5fr 2fr 1.6fr 0.5fr auto; gap: 8px; align-items: end; padding: 10px 0; border-bottom: 1px solid var(--rule); }
-.region-row label { font-size: 0.8rem; color: var(--ink-2); font-weight: 400; margin-bottom: 3px; }
 
 /* ---------- dialog & toast ---------- */
 dialog { border: 1px solid var(--rule-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); padding: 24px; max-width: 480px; width: calc(100% - 32px); }
@@ -260,7 +257,7 @@ dialog.danger h3 { color: var(--bad-ink); }
   .grid-2 { grid-template-columns: 1fr; }
   .ledger li { grid-template-columns: 1.6rem 6.5rem 1fr; }
   .ledger .runs { grid-column: 3; }
-  .journey-row, .region-row { grid-template-columns: 1fr 1fr; }
+  .journey-row { grid-template-columns: 1fr 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
   .tick.run i { animation: none; }

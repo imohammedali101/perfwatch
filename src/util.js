@@ -15,6 +15,31 @@ export function lineSplitter(onLine) {
   };
 }
 
+/** JSON.parse that returns a fallback instead of throwing (a damaged or empty column must not break a page). */
+export const parse = (s, fallback = null) => {
+  if (s == null) return fallback;
+  try { return JSON.parse(s); } catch { return fallback; }
+};
+
+/** The origin of a URL, or null when it is not one. */
+export const originOf = (u) => { try { return new URL(u).origin; } catch { return null; } };
+
+/** host and path, for labels. */
+export const shortUrl = (u) => { try { const x = new URL(u); return x.host + (x.pathname === '/' ? '' : x.pathname); } catch { return u; } };
+
+const dateFormats = new Map();
+/** The calendar parts of a moment in a named timezone. A repeated hour at a daylight-saving change has the same parts. */
+export function partsIn(when, timeZone) {
+  let f = dateFormats.get(timeZone);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' });
+    dateFormats.set(timeZone, f);
+  }
+  const p = Object.fromEntries(f.formatToParts(new Date(when)).map((x) => [x.type, x.value]));
+  const dow = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday);
+  return { date: `${p.year}-${p.month}-${p.day}`, hh: p.hour, mm: p.minute, dow, minuteOfDay: Number(p.hour) * 60 + Number(p.minute) };
+}
+
 /** fetch with a deadline that also covers reading the body: a server that sends headers and then stalls must not hang the caller. */
 export async function fetchWithTimeout(url, opts = {}, ms = 15000) {
   try {
@@ -73,18 +98,6 @@ export function killTree(pid, { wait = false } = {}) {
 export function isAlive(pid) {
   if (!pid) return false;
   try { process.kill(pid, 0); return true; } catch { return false; }
-}
-
-// "example.com" matches only example.com; "*.example.com" matches example.com and its subdomains.
-export function isAllowedHost(rawUrl, allowed = []) {
-  let host;
-  try { host = new URL(rawUrl).hostname.toLowerCase(); } catch { return false; }
-  return allowed.some((entry) => {
-    const e = String(entry).trim().toLowerCase();
-    if (!e) return false;
-    if (e.startsWith('*.')) { const base = e.slice(2); return host === base || host.endsWith('.' + base); }
-    return host === e;
-  });
 }
 
 export function validUrl(u) {
