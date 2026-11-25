@@ -433,15 +433,16 @@ const scheduleVis = (form) => $$('[data-mode]', form).forEach((el) => { el.hidde
 // Plans
 // =====================================================================
 page(/^\/plans$/, async () => {
-  const plans = await api('GET', '/api/plans');
+  const [plans, cap] = await Promise.all([api('GET', '/api/plans'), api('GET', '/api/capacity')]);
   view.innerHTML = `<div class="page-head"><div><h1>Plans</h1><p>A plan is a set of pages tested on chosen devices and networks, a fixed number of times, on a schedule or on demand.</p></div>
     <a class="btn primary" href="#/plans/new">New plan</a></div>
     <section class="panel">${plans.length ? `<div class="table-wrap"><table><thead><tr><th>Plan</th><th class="num">Audits per batch</th><th>Schedule</th><th>Next run</th><th>Active</th><th></th></tr></thead><tbody>
-      ${plans.map((p) => `<tr><td><a href="#/plans/${p.id}"><strong>${esc(p.name)}</strong></a><br><span class="faint small">${p.config.urls.length} page${p.config.urls.length > 1 ? 's' : ''}, ${p.config.devices.length} device${p.config.devices.length > 1 ? 's' : ''}, ${p.config.networks.length} network${p.config.networks.length > 1 ? 's' : ''}, ${p.config.runs} runs each${p.config.crawl?.enabled ? `, discovers up to ${p.config.crawl.maxPages} pages ${p.config.crawl.depth} levels deep` : ''}</span></td>
+      ${plans.map((p) => `<tr><td><a href="#/plans/${p.id}"><strong>${esc(p.name)}</strong></a>${p.config.priority && p.config.priority !== 'normal' ? ` <span class="pill ${p.config.priority === 'critical' ? 'warn' : ''}">${esc(p.config.priority)}</span>` : ''}<br><span class="faint small">${p.config.urls.length} page${p.config.urls.length > 1 ? 's' : ''}, ${p.config.devices.length} device${p.config.devices.length > 1 ? 's' : ''}, ${p.config.networks.length} network${p.config.networks.length > 1 ? 's' : ''}, ${p.config.runs} runs each${p.config.crawl?.enabled ? `, discovers up to ${p.config.crawl.maxPages} pages ${p.config.crawl.depth} levels deep` : ''}</span></td>
         <td class="num">${p.upTo ? 'up to ' : ''}${p.totalRuns}<br><span class="faint small">about ${p.estMin} min</span></td><td>${esc(p.scheduleText)}</td><td>${p.nextRun ? fmtDate(p.nextRun) : '–'}</td>
         <td><label class="check"><input type="checkbox" data-act="toggle" data-id="${p.id}" ${p.enabled ? 'checked' : ''}> ${p.enabled ? 'On' : 'Off'}</label></td>
         <td class="num"><div class="row" style="justify-content:flex-end"><button class="small" data-act="run" data-id="${p.id}">Run now</button><a class="btn small" href="#/plans/${p.id}">Edit</a><a class="btn small" href="#/plans/new?from=${p.id}" title="New plan with these settings">Clone</a></div></td></tr>`).join('')}
     </tbody></table></div>` : '<p class="empty"><strong>No plans yet.</strong> A plan says which pages, devices and networks to test, how often, and on what schedule. <a href="#/plans/new">Create your first plan</a>.</p>'}</section>`;
+  if (cap.warnings.length) view.insertAdjacentHTML('beforeend', `<section class="panel"><div class="notice warn"><strong>These plans may not keep up with each other (${cap.busyPercent}% of the day is booked).</strong><ul>${cap.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div></section>`);
   S.actions.run = async (el) => queuedToast(await api('POST', `/api/plans/${el.dataset.id}/run`, {}));
   S.actions.toggle = async (el) => { await api('PATCH', `/api/plans/${el.dataset.id}`, { enabled: el.checked }); toast(el.checked ? 'Plan turned on. Its schedule is active.' : 'Plan turned off. It will not run on schedule.'); render(); };
 }, '/plans');
@@ -510,6 +511,7 @@ page(/^\/plans\/(new|\d+)$/, async (id, q) => {
     <fieldset><legend>Load test after the audits</legend><div class="fields"><div class="field"><label for="k6">Load test</label><select id="k6"><option value="">None</option>${profiles.map((p) => `<option value="${p.id}" ${c.k6ProfileId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><span class="hint">Runs last, alone, from this computer.</span></div></div></fieldset>
     <hr class="section-rule">
     <fieldset><legend>Schedule</legend>
+      <div class="field"><label for="priority">Priority</label><select id="priority">${[['critical', 'Critical: runs before waiting normal and low plans'], ['normal', 'Normal'], ['low', 'Low: runs after the others']].map(([v, l]) => `<option value="${v}" ${(c.priority || 'normal') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><span class="hint">Only decides who goes first when several batches are waiting. A batch that is already running is never interrupted.</span></div>
       ${scheduleFields(sc)}
       <label class="check"><input type="checkbox" id="enabled" ${plan.enabled ? 'checked' : ''}><span>Plan is active<span class="hint">Turn off to stop scheduled runs without deleting the plan.</span></span></label>
     </fieldset>
@@ -528,7 +530,7 @@ page(/^\/plans\/(new|\d+)$/, async (id, q) => {
       devices: checked('device'), networks: checked('network'), regions: checked('region'),
       runs: Number($('#runs').value), warmup: $('#warmup').checked, method: $('#method').value,
       psi: { enabled: $('#psi').checked, strategies: [$('#psi-mobile').checked && 'mobile', $('#psi-desktop').checked && 'desktop'].filter(Boolean) },
-      crux: { enabled: $('#crux').checked }, probe: { enabled: $('#probe').checked }, k6ProfileId: $('#k6').value ? Number($('#k6').value) : null,
+      crux: { enabled: $('#crux').checked }, probe: { enabled: $('#probe').checked }, priority: $('#priority').value, k6ProfileId: $('#k6').value ? Number($('#k6').value) : null,
       crawl: { enabled: $('#cr-on').checked, depth: Number($('#cr-depth').value), maxPages: Number($('#cr-max').value), scope: $('#cr-scope').value,
         ignoreQuery: $('#cr-query').checked, respectRobots: $('#cr-robots').checked, exclude: $('#cr-ex').value.split('\n').map((x) => x.trim()).filter(Boolean) },
     },
@@ -540,7 +542,7 @@ page(/^\/plans\/(new|\d+)$/, async (id, q) => {
   };
   const validate = debounce(async () => {
     const b = body(), gen = S.gen;
-    const v = await api('POST', '/api/plans/validate', b).catch(() => null);
+    const v = await api('POST', '/api/plans/validate', { ...b, id: isNew ? null : Number(id) }).catch(() => null);
     if (!v || gen !== S.gen) return;
     $('#summary').innerHTML = `<div class="notice ${v.errors.length ? 'bad' : v.warnings.length ? 'warn' : ''}">
       <strong>${v.upTo ? `Up to ${v.pages} pages and ${v.totalRuns} audits per batch, up to about ${v.estMin} minutes.` : `${v.totalRuns} audits per batch, about ${v.estMin} minutes.`}</strong> ${esc(v.scheduleText)}${b.schedule.enabled && v.nextRun ? `, next at ${fmtDate(v.nextRun)}` : ''}.

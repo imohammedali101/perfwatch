@@ -136,10 +136,16 @@ export function healStuckBatches() {
   return stuck.length;
 }
 
+/** The batch to run next: the most important waiting one (critical, normal, low), oldest first within a priority. A running batch is never interrupted. */
+export function nextQueuedBatch() {
+  return get(`SELECT * FROM batches WHERE status = 'queued'
+    ORDER BY CASE WHEN json_valid(config) THEN CASE json_extract(config, '$.plan.priority') WHEN 'critical' THEN 0 WHEN 'low' THEN 2 ELSE 1 END ELSE 1 END, id LIMIT 1`);
+}
+
 async function tick() {
   if (busy) return;
   healStuckBatches();
-  const b = get("SELECT * FROM batches WHERE status = 'queued' ORDER BY id LIMIT 1");
+  const b = nextQueuedBatch();
   if (b) await execute(b);
 }
 

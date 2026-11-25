@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { all, get, run, tx, now, parse, log, getSettings, saveSettings, usage, errorStats, sqlStats, DATA_DIR, DIRS, DB_PATH, DEFAULT_SETTINGS, LOCAL_KEYS, LOCAL_CONFIG_PATH } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, K6_TYPES, CORE_METRICS, PROBLEM_STEPS } from './presets.js';
-import { normalizePlan, normalizeSchedule, describeSchedule, scheduleFit, INTERVALS, validTimezone } from './plans.js';
+import { normalizePlan, normalizeSchedule, describeSchedule, scheduleFit, capacityWarnings, busyMinutesPerDay, INTERVALS, validTimezone } from './plans.js';
 import { normalizeProfile, buildPlan } from './tools/k6.js';
 import { queuePlan, queueLoad, activeBatchFor, cancelBatch, runnerState, stallSeconds, recoverOnStartup, startRunner, LH_VERSION } from './runner.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -231,11 +231,34 @@ function checkProfile(body, s) {
   const sc = normalizeSchedule(body.schedule || {}, s);
   return { profile, plan, sc, errors: [...errors, ...sc.errors], warnings: [scheduleFit(Math.ceil(plan.seconds / 60), sc.schedule)].filter(Boolean) };
 }
+/** Every plan and load test that runs on a schedule, with how long one run takes, for the capacity check. */
+function capacityJobs(s, skipPlanId = null) {
+  const jobs = [];
+  for (const p of all('SELECT id, name, config, schedule FROM plans WHERE enabled = 1')) {
+    const schedule = parse(p.schedule);
+    if (!schedule?.enabled || p.id === skipPlanId) continue;
+    const config = parse(p.config);
+    jobs.push({ name: p.name, estMin: normalizePlan(config, s, k6SecondsFor(config, s)).estMin, schedule });
+  }
+  for (const p of all('SELECT name, config, schedule FROM k6_profiles WHERE schedule IS NOT NULL')) {
+    const schedule = parse(p.schedule);
+    if (schedule?.enabled) jobs.push({ name: p.name, estMin: Math.ceil(buildPlan(normalizeProfile(parse(p.config)), s).plan.seconds / 60), schedule });
+  }
+  return jobs;
+}
+/** The capacity warnings that concern the plan being checked or saved (another plan's problem is not repeated on every edit). */
+function capacityNotes(body, estMin, schedule, s, id = null) {
+  if (!schedule.enabled) return [];
+  const name = String(body.name || '').trim() || 'This plan';
+  return capacityWarnings([...capacityJobs(s, id), { name, estMin, schedule }]).filter((w) => w.includes(`"${name}"`) || /of every 24 h/.test(w));
+}
+route('GET', '/api/capacity', () => { const jobs = capacityJobs(getSettings()); return { warnings: capacityWarnings(jobs), busyPercent: Math.round((busyMinutesPerDay(jobs) / 1440) * 100) }; });
 const savePlan = (body, id) => {
   const s = getSettings();
   const name = String(body.name || '').trim().slice(0, 80);
   if (!name) throw bad('Give the plan a name.');
-  const { p, sc, errors, warnings } = checkPlan(body, s);
+  const { p, sc, errors, warnings: checked } = checkPlan(body, s);
+  const warnings = [...checked, ...capacityNotes(body, p.estMin, sc.schedule, s, id)];
   if (p.config.k6ProfileId && !get('SELECT 1 FROM k6_profiles WHERE id = ?', p.config.k6ProfileId)) errors.push('The selected load test profile no longer exists.');
   if (errors.length) throw bad(errors[0], errors);
   if (id) run('UPDATE plans SET name = ?, config = ?, schedule = ?, enabled = ?, updated_at = ? WHERE id = ?', name, JSON.stringify(p.config), JSON.stringify(sc.schedule), body.enabled === false ? 0 : 1, now(), id);
@@ -243,8 +266,9 @@ const savePlan = (body, id) => {
   return { plan: planOut(get('SELECT * FROM plans WHERE id = ?', id), s), warnings };
 };
 route('POST', '/api/plans/validate', ({ body }) => {
-  const { p, sc, errors, warnings } = checkPlan(body, getSettings());
-  return { errors, warnings, totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) };
+  const s = getSettings();
+  const { p, sc, errors, warnings } = checkPlan(body, s);
+  return { errors, warnings: [...warnings, ...capacityNotes(body, p.estMin, sc.schedule, s, Number(body.id) || null)], totalRuns: p.totalRuns, estMin: p.estMin, upTo: p.upTo, pages: p.pages, scheduleText: describeSchedule(sc.schedule), nextRun: nextRun(0, sc.schedule) };
 });
 route('POST', '/api/plans', ({ body }) => savePlan(body));
 route('PUT', '/api/plans/:id', ({ params, body }) => { const id = int(params.id); if (!get('SELECT 1 FROM plans WHERE id = ?', id)) throw new HttpError(404, 'Plan not found'); return savePlan(body, id); });

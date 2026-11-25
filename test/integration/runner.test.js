@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { all, get, run, now, saveSettings, writeLocalConfig, DIRS } from '../../src/db.js';
-import { queuePlan, queueLoad, cancelBatch, runBatchById, recoverOnStartup, healStuckBatches } from '../../src/runner.js';
+import { queuePlan, queueLoad, cancelBatch, runBatchById, recoverOnStartup, healStuckBatches, nextQueuedBatch } from '../../src/runner.js';
 import { normalizePlan, normalizeSchedule } from '../../src/plans.js';
 import { isAlive, sleep } from '../../src/util.js';
 import { commandLines } from '../../src/tools/procs.js';
@@ -332,4 +332,13 @@ test('one batch at a time holds for every entry point: a second runBatchById whi
   await running;
   assert.equal(batch(first).status, 'done');
   assert.deepEqual(cancelBatch(second), { ok: true });
+});
+
+test('the next batch is the most important waiting one, oldest first within a priority; a running batch is never interrupted', async () => {
+  const mk = (priority, name) => queuePlan(plan({ urls: [u(`fake=ok&p=${name}`)], runs: 1, priority }, name), 'manual');
+  const low = mk('low', 'low'), normal1 = mk('normal', 'n1'), critical = mk('critical', 'crit'), normal2 = mk('normal', 'n2');
+  const order = [];
+  for (let i = 0; i < 4; i++) { const b = nextQueuedBatch(); order.push(b.id); cancelBatch(b.id); }
+  assert.deepEqual(order, [critical, normal1, normal2, low]);
+  assert.equal(nextQueuedBatch(), undefined);
 });

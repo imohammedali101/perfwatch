@@ -38,6 +38,7 @@ export function normalizePlan(input = {}, settings, k6Seconds = 0) {
     psi: { enabled: !!input.psi?.enabled, strategies: strategies.length ? strategies : ['mobile'] },
     crux: { enabled: !!input.crux?.enabled },
     probe: { enabled: input.probe?.enabled !== false }, // network path check; on unless switched off
+    priority: ['critical', 'low'].includes(input.priority) ? input.priority : 'normal', // who goes first when batches are waiting
     k6ProfileId: input.k6ProfileId ? Number(input.k6ProfileId) : null,
     crawl: normalizeCrawl(input.crawl, errors),
   };
@@ -89,6 +90,35 @@ export function normalizeSchedule(input = {}, settings) {
 export function scheduleFit(estMin, schedule) {
   if (!schedule?.enabled || schedule.mode !== 'interval' || !(estMin > schedule.intervalMin)) return null;
   return `A batch takes about ${estMin} min but the plan repeats every ${schedule.intervalMin} min; slots will be skipped. Widen the interval or make the batch smaller.`;
+}
+
+/** How many times a schedule starts a run on an average day (set times count once per chosen weekday). */
+export function runsPerDay(s) {
+  if (!s?.enabled) return 0;
+  const dayShare = s.days?.length && s.days.length < 7 ? s.days.length / 7 : 1;
+  return (s.mode === 'times' ? s.times.length : 1440 / s.intervalMin) * dayShare;
+}
+const duration = (min) => (min < 90 ? `${Math.round(min)} min` : `${(min / 60).toFixed(1)} h`);
+/** Minutes of an average day that the scheduled jobs need, since batches run one at a time. */
+export const busyMinutesPerDay = (jobs) => jobs.reduce((a, j) => a + runsPerDay(j.schedule) * j.estMin, 0);
+
+/**
+ * What goes wrong when scheduled plans and load tests share the one runner. jobs: { name, estMin, schedule }.
+ * A run that takes longer than another job's repeat interval makes that job skip slots while it runs (a running
+ * batch is never interrupted, so priority only decides who goes first when both are waiting); and a day with
+ * more booked than it can hold makes everything queue.
+ */
+export function capacityWarnings(jobs) {
+  const live = jobs.filter((j) => runsPerDay(j.schedule) > 0);
+  const blocks = [];
+  for (const waiting of live.filter((j) => j.schedule.mode === 'interval')) {
+    for (const long of live) if (long !== waiting && long.estMin > waiting.schedule.intervalMin) blocks.push({ waiting, long, slots: Math.floor(long.estMin / waiting.schedule.intervalMin) });
+  }
+  const out = blocks.sort((a, b) => b.slots - a.slots).slice(0, 3).map(({ waiting, long, slots }) =>
+    `"${long.name}" takes about ${duration(long.estMin)} per run, longer than "${waiting.name}" repeats (every ${waiting.schedule.intervalMin} min): while it runs, "${waiting.name}" waits and about ${slots} of its slots are skipped, every time "${long.name}" runs. Split "${long.name}" into smaller plans or run it less often.`);
+  const busy = busyMinutesPerDay(live);
+  if (busy > 0.8 * 1440) out.push(`Your scheduled plans and load tests need about ${(busy / 60).toFixed(1)} h of every 24 h (${Math.round((busy / 1440) * 100)}%). Batches run one at a time, so they will queue and slots will be skipped. Make plans smaller or less frequent.`);
+  return out;
 }
 
 export function describeSchedule(s) {

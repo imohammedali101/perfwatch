@@ -263,3 +263,17 @@ test('a load test that a plan uses cannot be deleted; once the plan is gone it c
   await srv.api('DELETE', `/api/plans/${plan.id}`);
   assert.equal((await srv.api('DELETE', `/api/k6profiles/${prof.id}`)).status, 200);
 });
+
+test('capacity: the API says which plan keeps another one waiting, in the plan check and on its own', async () => {
+  const cfg = (urls, extra = {}) => ({ urls, devices: ['moto-g-power', 'desktop-1350'], networks: ['slow-4g'], runs: 5, warmup: true, ...extra });
+  const quick = (await srv.api('POST', '/api/plans', { name: 'Critical pages', config: cfg(['https://c.test/'], { devices: ['moto-g-power'], runs: 1, warmup: false }), schedule: { enabled: true, mode: 'interval', intervalMin: 15, timezone: 'UTC' } })).json.plan;
+  assert.ok(quick.estMin < 15);
+  const manyUrls = Array.from({ length: 20 }, (_, i) => `https://s.test/p${i}`);
+  const sweep = { name: 'Full sweep', config: cfg(manyUrls), schedule: { enabled: true, mode: 'times', times: ['02:00'], timezone: 'UTC' } };
+  const check = (await srv.api('POST', '/api/plans/validate', sweep)).json;
+  assert.match(check.warnings.join(' '), /"Full sweep" takes about .* longer than "Critical pages" repeats \(every 15 min\)/);
+  await srv.api('POST', '/api/plans', sweep);
+  const cap = (await srv.api('GET', '/api/capacity')).json;
+  assert.ok(cap.warnings.some((x) => /"Full sweep" takes about/.test(x)), cap.warnings.join(' | '));
+  assert.equal(typeof cap.busyPercent, 'number');
+});
