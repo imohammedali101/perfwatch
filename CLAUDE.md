@@ -7,8 +7,7 @@ Rules:
 - If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
-
-Here graphify-out/ is local and gitignored. It is built code-only (no LLM, no data leaves the machine); keep it that way with `GRAPHIFY_BACKEND=none` and `GRAPHIFY_QUERY_LOG_DISABLE=1`. `.graphifyignore` excludes data, results and session transcripts.
+- A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
 
 ## PerfWatch working rules (decided with the owner)
 
@@ -19,3 +18,4 @@ Here graphify-out/ is local and gitignored. It is built code-only (no LLM, no da
 - A schema change needs a MIGRATIONS entry, a SCHEMA_VERSION bump and a migration test; a missed bump makes existing databases refuse to start.
 - Ad-hoc scripts that import src/db.js must set PERFWATCH_DATA to a temp folder first (importing migrates the real database).
 - Edit files with the editor tools, not shell heredocs (they strip backslashes and expand backticks).
+- Start, stop and check commands (verified on Windows) are in CMD.md. The server is one process; its pid is in data/instance.pid.

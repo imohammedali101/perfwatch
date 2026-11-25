@@ -44,7 +44,7 @@ npm start
 
 The terminal prints a link such as `http://127.0.0.1:8787/?token=…`. Open it. The token signs you in, your browser remembers it, and it is also saved in `data/access-token`.
 
-Stop PerfWatch with `Ctrl+C`. Scheduled tests only run while it is running, so keep it open or [run it as a service](#running-it-permanently).
+Start it in the background, stop it from another window, check that it is running and see where the data lives in [CMD.md](CMD.md). Stop PerfWatch with `Ctrl+C`. Scheduled tests only run while it is running, so keep it open or [run it as a service](#running-it-permanently).
 
 - **Windows:** use PowerShell or Command Prompt. The commands are the same.
 - **macOS:** if Chrome is not found, set `"chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"` in `data/local-config.json`.

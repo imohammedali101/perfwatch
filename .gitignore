@@ -6,3 +6,5 @@ test-results/
 soak-results/
 campaign-results/
 graphify-out/
+perfwatch.*.log
+perfwatch.log
