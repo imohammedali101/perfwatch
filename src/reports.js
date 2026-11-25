@@ -346,12 +346,13 @@ function baselineMarkdown(b) {
 export const COMPARISON_METHOD = 'history-interval-v1';
 
 const fmtDelta = (id, d) => {
-  const sign = d > 0 ? '+' : d < 0 ? '−' : '';
-  return id === 'score' ? `${sign}${Math.round(Math.abs(d))} pts` : `${sign}${fmt(id, Math.abs(d))}`;
+  const body = id === 'score' ? `${Math.round(Math.abs(d))} pts` : fmt(id, Math.abs(d));
+  const zero = /^0(\.0*)?(\s|$)/.test(body); // a change that rounds to nothing carries no sign
+  return `${zero ? '' : d > 0 ? '+' : d < 0 ? '−' : ''}${body}`;
 };
 const fmtChange = (r) => {
   const abs = fmtDelta(r.id, r.diff);
-  return r.change == null ? abs : `${abs} (${r.change > 0 ? '+' : ''}${r.change.toFixed(1)}%)`;
+  return r.change == null ? abs : `${abs} (${r.change > 0 ? '+' : r.change < 0 ? '−' : ''}${Math.abs(r.change).toFixed(1)}%)`;
 };
 const fmtRange = (r) => (r.interval ? `${fmt(r.id, Math.max(0, r.interval[0]))} to ${fmt(r.id, r.id === 'score' ? Math.min(100, r.interval[1]) : r.interval[1])}` : '–');
 

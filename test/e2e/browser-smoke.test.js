@@ -98,3 +98,27 @@ test('login page renders and rejects a wrong token', { skip: !chromePath && 'Chr
   assert.deepEqual(errors, []);
   await ctx.close();
 });
+
+// A phone is 390 px wide: no page may scroll sideways (a wide table scrolls inside its own box; a long URL wraps).
+// Found on a real site: the one-row navigation widened the whole page, and long script URLs in a report did the same.
+test('no page scrolls sideways at phone width', { skip: !chromePath && 'Chrome is not installed', timeout: 180000 }, async () => {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 390, height: 844 });
+  const wide = [];
+  try {
+    await page.goto(`${srv.base}/?token=${srv.token}`, { waitUntil: 'networkidle0' });
+    for (const r of routes()) {
+      const prev = await page.$eval('#view', (el) => el.dataset.ready || '');
+      await page.evaluate((h) => { location.hash = h; }, `#${r}`);
+      await page.waitForFunction((p) => { const v = document.querySelector('#view'); return v.dataset.ready && v.dataset.ready !== p; }, { timeout: 30000 }, prev);
+      const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      if (over > 1) {
+        const who = await page.evaluate(() => [...document.querySelectorAll('#view *')].filter((el) => !el.closest('.table-wrap') && (el.getBoundingClientRect().right > window.innerWidth + 1 || el.scrollWidth > el.clientWidth + 1))
+          .slice(0, 4).map((el) => `${el.tagName}.${el.className}#${el.id} "${(el.textContent || '').trim().slice(0, 40)}"`));
+        wide.push(`${r}: ${over}px ${who.join(' | ')}`);
+      }
+    }
+    assert.deepEqual(wide, []);
+  } catch (e) { await saveEvidence(page, 'phone-overflow', wide, e); throw e; }
+  await page.close();
+});

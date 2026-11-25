@@ -73,7 +73,7 @@ small, .small { font-size: 0.875rem; }
 .faint { color: var(--ink-3); }
 
 /* ---------- layout ---------- */
-.shell { display: grid; grid-template-columns: 228px 1fr; min-height: 100%; }
+.shell { display: grid; grid-template-columns: 228px minmax(0, 1fr); min-height: 100%; }
 .side {
   background: var(--surface);
   border-right: 1px solid var(--rule);
@@ -105,6 +105,10 @@ main:focus { outline: none; }
 .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r-md); padding: 22px 24px; }
 #view > .panel, #view > .grid-2, #view > form, #live > .panel, #view > section { margin-bottom: 20px; }
 .grid-2 > .panel { margin: 0; }
+/* Long names, paths and URLs wrap instead of widening a phone screen; a grid cell may shrink below its longest word; tables keep scrolling in their own box. */
+.grid-2 > *, .fields > *, .field, .page-head > * { min-width: 0; }
+h1, h2, h3, .page-head p, .panel { overflow-wrap: anywhere; }
+.table-wrap { overflow-wrap: normal; }
 form > .panel { margin-bottom: 20px; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 .panel-head p { margin: 4px 0 0; }
@@ -247,7 +251,7 @@ dialog.danger h3 { color: var(--bad-ink); }
 
 /* ---------- small screens ---------- */
 @media (max-width: 900px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
   .side { position: static; height: auto; flex-direction: row; align-items: center; padding: 14px 16px; gap: 16px; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--rule); }
   .brand span, .side-foot { display: none; }
   .nav { flex-direction: row; }
