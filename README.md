@@ -73,14 +73,17 @@ Any site can be tested. There is no allow-list.
 | Warm-up run | On by default. One extra first run warms server caches. It is stored but not counted. |
 | Throttling | *Simulated* is the most consistent (default). *Applied* is slower and closer to a real slow connection. |
 | Regions | This computer, plus any [VPN regions](#option-a-vpn-rotation-on-this-computer). |
-| Google data | PageSpeed Insights (mobile and/or desktop) and CrUX. |
+| Google data | PageSpeed Insights (mobile and/or desktop) and CrUX. PSI can be limited to once every N hours per page (new plans: 6), which also spreads the daily budget through the day. |
 | Network path check | On by default. 3 small requests and about 1 second per page. |
 | Load test | Optionally run a k6 load test at the end of every batch. |
+| Priority | Critical, normal or low. Decides which waiting batch runs next; a batch that is already running is never interrupted. |
 | Schedule | A fixed interval (15 minutes to daily) or set times of day, in any timezone, on chosen weekdays. |
 
 Each combination of page × device × network × region is one *test*, run the number of times you chose. The form shows the total and an estimated duration as you type (including an attached load test), and warns when a batch would take longer than its interval, because the slots it cannot make are skipped. Press **Run now** to start at once, or let the schedule run it. Pressing it again while that batch is still waiting or running does not queue a second one.
 
 **Several sites:** one plan per site is the simplest layout. **Clone** on the Plans page opens a new plan prefilled from an existing one, so a second site is a copy with a different URL.
+
+**Tiers (frequent critical pages plus a thorough sweep):** make two plans for the site. A small *critical* plan (your key pages, one or two devices, 3 to 5 runs) every 15 minutes with priority **Critical**, and a *comprehensive* plan (all pages, all devices and networks) once a day or week at a quiet hour. Keep the critical plan's pages and settings fixed so its history stays comparable. Batches run one at a time and a running batch is never interrupted, so a comprehensive batch that takes 5 hours makes a 15-minute plan skip about 20 slots; the Plans page and the plan form warn when that will happen (and when the plans together need more than 80% of the day). Split a long sweep into several smaller plans, or run it less often.
 
 #### Discover linked pages
 
@@ -127,7 +130,9 @@ A **phase** is a named group of batches, such as *Baseline* and *After image opt
   - the runs on each side differ significantly (Mann–Whitney test, p < 0.05). Phases are compared using one median per batch, because runs inside a batch share the same conditions.
 
   With fewer than 5 runs per side (or fewer than 4 batches per phase) a change is shown as *low confidence*. When runs vary a lot, the report states how big a change those runs *could* have shown, so *Within noise* is never mistaken for *no change*.
-- **Notes** for mixed Lighthouse or Chrome versions, different emulation, throttling or run counts, and tests missing from some columns.
+- **Comparability.** A change is only called better or worse when the two columns were measured alike. If the measurement itself differs (device emulation or network throttling values, throttling method, Lighthouse major version), the row reads *Not comparable* and says why. If something that can move the numbers differs (Chrome major version, a Lighthouse minor version, the warm-up on in one column only, test machine speed more than 20% apart, the page ending at a different address), the direction is kept but marked *(conditions differ)* and not counted in the headline. Different run counts and tests missing from some columns are noted.
+
+**How much evidence is a comparison?** The runs of one batch are taken back to back under the same conditions (machine load, server and CDN state), so they are not independent evidence. Comparing two *single batches* tests those runs against each other, which overstates confidence when the runs share a lot of their variation. A known-truth simulation (`node scripts/simulate-stats.js`) measures it for a noisy metric such as simulated LCP: false alarms stay near 3% when runs are independent, but reach about 13% when a fifth of the variation is shared within a batch and about 29% at half. Comparing **phases** (one median per batch, several batches a side) stays at 3–5% whatever the sharing. So treat a verdict between two single batches as an indication, and use phases for conclusions. `npm run validate:accuracy -- --url https://your.site/` measures how much your own page shares.
 
 A batch report automatically compares the batch with up to 5 earlier batches of the same plan.
 
@@ -139,7 +144,7 @@ Every report has the same structure:
 |---|---|
 | Header | Period, timezone, batches, generated time, report ID |
 | 1. Summary | Verdict (Good / Needs attention / Unreliable) and key findings in plain language |
-| 2. Data quality | Batches completed versus planned, run counts, failures, versions, machine speed, warnings |
+| 2. Data quality | Scheduled slots planned, ran, skipped (busy) and missed; batches completed; run counts, failures, versions, machine speed, warnings, a page that ended at a different address |
 | 3. Results | Lab (Lighthouse), lab (PSI), field (CrUX), load (k6) and network path, plus top opportunities and where main-thread time went for the 25 slowest tests |
 | 4. Comparison | This batch next to earlier batches, or all phases side by side |
 | 5. Failures and skips | Every failed or skipped step and run, with the reason |
@@ -214,7 +219,9 @@ npm run agent -- import bundle.json     # on your main computer
 - **One automatic retry** per failed run. Every failure is recorded and shown.
 - **Dead hosts are detected.** If a site stops answering mid-batch, its remaining pages are skipped instead of burning minutes on timeouts.
 - **A broken Chrome is detected.** If four audits in a row fail across two pages while the pages answer, the remaining Lighthouse steps of the batch are skipped with the last error, instead of two attempts per run per page at up to 150 s each.
-- **Failed batches count as errors**, so the sidebar and `GET /api/health` show them. A deleted load test still appears in its plan's batches as a skipped step with the reason.
+- **Failed batches count as errors**, so the sidebar and `GET /api/health` show them. A deleted load test still appears in its plan's batches as a skipped step with the reason. A PSI or CrUX step skipped for budget or a missing key is a quota decision and does not make the batch partial.
+- **The network check cannot hang a batch.** Each request and the whole check have absolute time limits, so a server that keeps dripping its response is cut off.
+- **Missed runs are recorded.** Slots that passed while scheduling was paused, the computer slept or PerfWatch was not running are stored as skipped (with the reason), so a report can say how many scheduled slots were planned and how many ran.
 - **A full disk stops a batch cleanly.** Free space is checked before every step that writes, not only at the start; below the limit the remaining steps are skipped with the reason and the batch is closed normally with what it measured.
 - **Crash recovery.** After a restart an unfinished batch is marked *interrupted* with its results kept, and leftover Chrome and k6 processes are stopped (only processes that carry a PerfWatch marker).
 - **Stuck batches are flagged** on Overview when a step makes no progress for longer than it legitimately could.
@@ -222,7 +229,7 @@ npm run agent -- import bundle.json     # on your main computer
 - **No double runs.** Each scheduled slot has a unique id, including across daylight-saving changes. A slot is skipped and recorded if the previous batch is still running.
 - **Raw data is never edited.** Statistics and reports are always calculated from it. Each batch and run records Lighthouse and Chrome versions, machine speed (benchmarkIndex), operating system and settings.
 - **Daily database backup,** keeping the last 7. It copies a few hundred pages at a time so the server keeps answering (a 126 MB database: longest pause 70 ms), and it is written under a temporary name and moved into place only when complete.
-- **Retention.** Raw run files are deleted after 90 days. Metrics and batch records are kept forever.
+- **Retention.** Raw run files are deleted after 90 days, except those of batches that belong to a phase (the baselines you compare against); a report says when a raw file is gone. Metrics and batch records are kept forever.
 - **Long histories stay usable.** Tested with a year of 15-minute batches (35,040 batches, 280,000 runs, 340 MB): dashboard pages answer in under 100 ms and the Results page for a year takes about 4 seconds without slowing anything else. Large reports and the Results page are built in a separate thread, so nothing freezes the server for more than a few tens of milliseconds (a 75-day report used to stop it for 1.5 seconds). A request too big to analyse gets an explanation instead of an error.
 - **Safe upgrades.** A newer PerfWatch upgrades the database in place after taking a backup (`backups/pre-migration-…`), and an older one refuses to open a newer database.
 - **Safe imports.** An imported bundle is always stored as a finished batch and can never queue or start work.
@@ -308,6 +315,8 @@ To move PerfWatch to another computer, stop it and copy the whole `data` folder.
 - **PSI runs on Google's servers** in a location Google picks. Use it as a cross-check, not a replacement for local runs.
 - **Everything is measured from outside.** You see response times and errors, never your server's CPU, memory or database.
 - **LCP is a weak detector of small changes** on simulated throttling (see the note under [Compare](#4-phases-comparisons-and-reports)).
+- **Every audit starts with a cold browser cache** (a fresh browser profile with storage cleared). The warm-up run only warms the server and the CDN. Repeat-view testing with a warm browser cache is not offered.
+- **Backups contain the database only.** Raw run files are not copied (they are derived evidence and expire); a restore test starts a server on a restored copy.
 
 ## Development and testing
 
@@ -315,10 +324,11 @@ The tests use Node's built-in runner, so no test framework is installed.
 
 | Command | What it proves | Time |
 |---|---|---|
-| `npm test` | 187 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
+| `npm test` | 226 unit and integration tests: statistics and comparison rules, scheduler (daylight saving), plan and k6 validation, crawler, runner state machine (retry, timeout, Stop, crash recovery, pre-flight, dead-host and broken-Chrome handling), scheduler (one batch per slot, skips, load tests on their own), PSI/CrUX parsing, API security, imports, migrations, fault injection, Results and backup under load. Lighthouse and k6 are replaced by scripted stand-ins that use real processes, so Chrome is not needed. | ~35 s |
 | `npm run test:e2e` | One real Lighthouse run in real Chrome, a real k6 run (if installed), and every dashboard page opened in Chrome in light and dark mode, failing on any console error. | ~2 min |
 | `npm run test:perf` | Report build time on 12,000 runs, cost of the endpoints the dashboard polls (including SQL statements per poll while a large batch runs), and a year-scale benchmark (35,040 batches) with time, freeze and memory budgets for Results, reports, backup and start-up. | ~1 min |
 | `npm run validate:accuracy` | Real-Lighthouse check of the comparison rule on this machine: false alarms between identical batches (target ≤ 5%), detection of known +300 ms regressions, and how much variation the runs of one batch share (ICC). With `--url https://your.site/` it measures your own page (false alarms and ICC only). Suggests minimum-change values. | 30–90 min |
+| `node scripts/simulate-stats.js` | Known-truth simulation of the comparison rules: false alarms and power for single batches, phases and the report headline, against how much of the variation the runs of a batch share. Seeded, no browser, no database. | 15 s |
 | `npm run soak` | Back-to-back batches for 6 hours with the scripted stand-in. Samples `GET /api/diagnostics` every minute and prints PASS only if memory, handles, temp folder and database growth stay flat and no errors are logged. Options: `--real` (real Chrome), `--poll`, `--browser` (dashboard open), `--hours`, `--url`. | 6 h |
 | `npm run k6:capacity` | Real k6 against a server of known capacity: checks capacity figures and counters. | ~30 min |
 | `npm run faults:real` | Real-stack fault injection: kill -9 mid-audit and mid-k6, Stop, site outage, second server. | ~20 min |
