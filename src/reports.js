@@ -5,6 +5,7 @@ import { all, get, parse, getSettings, DATA_DIR } from './db.js';
 import { DEVICES, NETWORKS, METRICS, FIELD_METRICS, CORE_METRICS, K6_TYPES, PROBLEM_STEPS } from './presets.js';
 import { labGroups, fieldRecords, verdict, fmt, pct, ratingLabel, median, assessChange, assessAgainstHistory, hodgesLehmann, headlineLead, groupKey } from './stats.js';
 import { probeFlags } from './tools/probe.js';
+import { loadTestValidity } from './tools/k6.js';
 import { shortUrl as short, partsIn, pageIdentity } from './util.js';
 
 export const deviceLabel = (id) => DEVICES[id]?.label || (id?.startsWith('psi-') ? `PSI ${id.slice(4)}` : id);
@@ -58,7 +59,9 @@ export function reportRuns(scope, id, q = {}) {
   if (scope === 'batch') { // the batch and the earlier batches it is judged against
     const b = get('SELECT * FROM batches WHERE id = ?', id);
     const ids = [id, ...(b ? previousBatches(b).map((x) => x.id) : [])];
-    return get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${ids.map(() => '?').join(',')})`, ...ids).n;
+    const own = get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${ids.map(() => '?').join(',')})`, ...ids).n;
+    const base = get('SELECT id FROM phases WHERE is_baseline = 1'); // the baseline phase is read too
+    return own + (base ? get('SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (SELECT batch_id FROM phase_batches WHERE phase_id = ?)', base.id).n : 0);
   }
   const sub = scopeBatches(scope, id, q);
   return get(`SELECT COUNT(*) AS n FROM measurements WHERE batch_id IN (${sub.sql})`, ...sub.args).n;
@@ -278,6 +281,67 @@ export function compareColumns(columns, s) {
     calibrated: tests.some((t) => t.reference), indicative: tests.some((t) => t.rows.some(isIndicative)) };
 }
 
+/**
+ * A batch against the known-good baseline (the phase marked as baseline), next to the rolling reference. The rolling reference
+ * follows the page, so a slow decline becomes its normal; the baseline does not move. Per test the batch is judged by the same
+ * rule as against history (assessAgainstHistory), using the baseline's batch medians, and "drift" says how far the recent batches
+ * (the rolling reference, from `comp`) have moved away from the baseline. Returns null without a baseline, or { phase, note } when it cannot be used.
+ */
+export function baselineAgainst(data, comp, s) {
+  const phase = get('SELECT * FROM phases WHERE is_baseline = 1');
+  if (!phase || data.batches[0]?.kind !== 'audit') return null;
+  const out = { phase: { id: phase.id, name: phase.name }, tests: [], leftOut: 0 };
+  let pdata;
+  try { pdata = collect('phase', phase.id); } catch (e) { return { ...out, note: `The baseline "${phase.name}" is too large to read for this report: ${e.message}` }; }
+  if (pdata.batches.some((b) => b.id === data.batches[0].id)) return { ...out, note: `This batch is part of the baseline "${phase.name}", so it is not compared with it.` };
+  if (pdata.batches.length < 4) return { ...out, note: `The baseline "${phase.name}" has ${pdata.batches.length} batch${pdata.batches.length === 1 ? '' : 'es'}; at least 4 are needed before a batch is judged against it.` };
+  const thisCol = { kind: 'batch', data };
+  const perBatch = pdata.batches.map((b) => ({ kind: 'batch', data: { measurements: pdata.measurements.filter((m) => m.batch_id === b.id), batches: [b] } }));
+  for (const g of labGroups(data.measurements, s).filter((x) => x.tool === 'lighthouse')) {
+    const sig = configSig(thisCol, g.key);
+    const there = perBatch.filter((c) => okRunsByKey(c).has(g.key)).map((c) => ({ c, v: comparability(configSig(c, g.key), sig) }));
+    const alike = there.filter((x) => x.v.level === 'comparable'), usable = there.filter((x) => x.v.level !== 'not-comparable');
+    const pool = alike.length >= 3 ? alike : usable;
+    if (pool.length < 3) { if (there.length) out.leftOut++; continue; }
+    const level = alike.length >= 3 ? 'comparable' : 'qualified';
+    const rolling = comp?.tests.find((t) => t.key === g.key);
+    const rows = [];
+    for (const id of CMP_METRICS) {
+      const prev = pool.map((x) => { const xs = columnSamples(x.c, g.key, id); return xs.length >= 3 ? median(xs) : null; }).filter((x) => x != null);
+      const r = assessAgainstHistory(METRICS[id], prev, columnSamples(thisCol, g.key, id));
+      if (!r) continue;
+      const directional = r.assessment === 'Better' || r.assessment === 'Worse';
+      const recent = rolling?.rows.find((x) => x.id === id)?.interval;
+      const drift = recent ? (recent[0] + recent[1]) / 2 - r.a : null; // the recent batches' typical value against the baseline's
+      rows.push({ id, metric: METRICS[id].label, baseline: r.a, interval: r.interval, now: r.b, diff: r.diff, change: r.changePct, k: r.k, threshold: r.threshold,
+        assessment: directional && level === 'qualified' ? `${r.assessment} (conditions differ)` : r.assessment,
+        drift: drift != null && Math.abs(drift) > r.threshold ? drift : null, driftPct: drift != null && r.a ? (drift / Math.abs(r.a)) * 100 : null });
+    }
+    if (rows.length) out.tests.push({ key: g.key, label: testLabel(g), level, batches: pool.length, rows });
+  }
+  // The headline counts LCP rows with a calibrated verdict, with the same lead rule as the comparison headline.
+  const lcp = out.tests.map((t) => t.rows.find((r) => r.id === 'lcp')).filter(Boolean);
+  const worse = lcp.filter((r) => r.assessment === 'Worse').length, better = lcp.filter((r) => r.assessment === 'Better').length, lead = headlineLead(lcp.length);
+  out.worse = worse; out.better = better; out.testsJudged = lcp.length;
+  out.label = !lcp.length ? null : worse - better >= lead ? 'Worse than baseline' : better - worse >= lead ? 'Better than baseline' : 'Close to baseline';
+  return out;
+}
+
+function baselineMarkdown(b) {
+  const out = [`#### Against the baseline "${b.phase.name}"\n`];
+  if (b.note) { out.push(`_${b.note}_\n`); return out; }
+  if (!b.tests.length) { out.push('_No test of this batch has 3 or more comparable batches in the baseline._\n'); return out; }
+  out.push(`The batch is judged against the batches of the baseline phase (a stable reference that does not follow the page), by the same rule as against earlier batches: outside the expected range of the baseline's batch medians and bigger than the metric's minimum change. **${b.label}**: LCP worse in ${b.worse} and better in ${b.better} of ${b.testsJudged} test${b.testsJudged === 1 ? '' : 's'}. "Recent batches vs baseline" is how far the typical value of the rolling reference has moved from the baseline.\n`);
+  const shown = (r) => r.id === 'lcp' || r.assessment !== 'Within noise' || r.drift != null;
+  out.push(table(['Test', 'Metric', 'Baseline', 'Expected range', 'This batch', 'Change', 'Assessment', 'Recent batches vs baseline'],
+    b.tests.flatMap((t) => t.rows.filter(shown).map((r) => [t.label, r.metric, fmt(r.id, r.baseline), fmtRange(r), fmt(r.id, r.now), fmtChange(r), r.assessment,
+      r.drift == null ? '–' : `${fmtDelta(r.id, r.drift)}${r.driftPct != null ? ` (${r.driftPct > 0 ? '+' : ''}${r.driftPct.toFixed(1)}%)` : ''}`]))));
+  const drifted = b.tests.flatMap((t) => t.rows.filter((r) => r.drift != null && (METRICS[r.id].higherBetter ? r.drift < 0 : r.drift > 0)).map((r) => `${t.label}: ${r.metric}${r.driftPct != null ? ` ${Math.abs(r.driftPct).toFixed(0)}%` : ''} worse`));
+  if (drifted.length) out.push(`**Gradual decline:** the recent batches sit beyond the metric's minimum change on the wrong side of the baseline for ${drifted.join('; ')}. Each batch may look normal against its neighbours while the page has slowly moved.\n`);
+  if (b.leftOut) out.push(`${b.leftOut} test${b.leftOut === 1 ? ' was' : 's were'} not judged: fewer than 3 baseline batches were measured alike.\n`);
+  return out;
+}
+
 /** Version of the rules that turn two columns into a verdict, stored in every report so an old report can be told from a regenerated one. */
 export const COMPARISON_METHOD = 'history-interval-v1';
 
@@ -396,9 +460,13 @@ export function buildCompareReport(q) {
 
 // Capacity is the highest throughput actually sustained; k6 stops later than the true limit because
 // it judges thresholds over the whole run after a grace period (measured: stop rate 25% above capacity).
-export const breakpointText = (b, p, peak) => (b.stopped
+export const breakpointText = (b, p, peak, validity) => (validity?.status === 'inconclusive'
+  ? `No capacity figure: the result is inconclusive (${validity.reasons.join('; ')}).`
+  : b.stopped
   ? `${peak != null ? `Capacity about ${peak.toFixed(1)} journeys/s (the highest rate the site actually completed over 5 s). ` : ''}Limits failed while k6 was offering about ${Math.round(b.journeysPerSec)} journeys/s, ${b.atSec} s into the ramp: ${b.failed.join(', ')}.`
   : `Not reached: every limit held up to ${p?.maxRps ?? '?'} journeys/s, the top of the ramp${peak != null ? ` (highest completed rate ${peak.toFixed(1)}/s)` : ''}. Raise the maximum rate to find the limit.`);
+
+const VALIDITY_LABEL = { valid: 'Valid (site measured, limits held)', failed: 'Failed (site measured, a limit was not met)', inconclusive: 'Inconclusive' };
 
 const cacheShare = (c) => {
   const total = c.hit + c.miss + c.unknown;
@@ -454,6 +522,7 @@ export function buildReport(scope, id, q = {}) {
   }
   const compSpec = comparisonColumns(data, tz);
   const comp = compSpec ? compareColumns(compSpec.columns, s) : null;
+  const baseline = scope === 'batch' ? baselineAgainst(data, comp, s) : null;
   const generatedAt = new Date().toISOString();
   const reportId = `${scope}-${id ?? 'all'}-${generatedAt.replace(/[-:T]/g, '').slice(0, 12)}`;
   const times = data.batches.map((b) => b.started_at || b.created_at).filter(Boolean).sort();
@@ -482,8 +551,8 @@ export function buildReport(scope, id, q = {}) {
     else findings.push(`No LCP change beyond normal run-to-run noise from ${span}.`);
   }
   for (const f of field.slice(0, 2)) if (f.field.lcp) findings.push(`Real users (CrUX, ${f.formFactor.toLowerCase()}, 75th percentile): LCP ${fmt('lcp', f.field.lcp.p75, true)} (${ratingLabel[f.field.lcp.rating]})${f.field.inp ? `, INP ${fmt('inp', f.field.inp.p75, true)} (${ratingLabel[f.field.inp.rating]})` : ''}.`);
-  for (const l of loads.slice(-1)) if (l.metrics.breakpoint) findings.push(`Breakpoint test: ${breakpointText(l.metrics.breakpoint, l.metrics.profile, l.metrics.peakJourneysPerSec)}`);
-  for (const l of loads.slice(-1)) findings.push(`Load test (${K6_TYPES[l.metrics.type]?.label || l.metrics.type}, peak ${l.metrics.peakVUs} users): p95 ${Math.round(l.metrics.latency.p95)} ms, error rate ${pct(l.metrics.errorRate, 2)}, thresholds ${l.metrics.thresholdsPassed ? 'passed' : 'failed'}.`);
+  for (const l of loads.slice(-1)) if (l.metrics.breakpoint) findings.push(`Breakpoint test: ${breakpointText(l.metrics.breakpoint, l.metrics.profile, l.metrics.peakJourneysPerSec, loadTestValidity(l.metrics))}`);
+  for (const l of loads.slice(-1)) findings.push(`Load test (${K6_TYPES[l.metrics.type]?.label || l.metrics.type}, peak ${l.metrics.peakVUs} users): p95 ${Math.round(l.metrics.latency.p95)} ms, error rate ${pct(l.metrics.errorRate, 2)}, thresholds ${l.metrics.thresholdsPassed ? 'passed' : 'failed'}; verdict ${VALIDITY_LABEL[loadTestValidity(l.metrics).status]}.`);
   for (const p of probes) for (const f of probeFlags(p.metrics).filter((x) => x.level === 'bad')) findings.push(`Network path, ${short(p.url)}: ${f.text}.`);
   const problemSteps = data.steps.filter((x) => PROBLEM_STEPS.includes(x.status));
   if (problemSteps.length) findings.push(`${problemSteps.length} step${problemSteps.length === 1 ? '' : 's'} failed or were skipped (see section 5).`);
@@ -576,7 +645,9 @@ export function buildReport(scope, id, q = {}) {
   for (const l of loads) {
     const k = l.metrics;
     md.push(`#### ${K6_TYPES[k.type]?.label || k.type} test, batch #${l.batch_id} (${fmtDate(l.created_at, tz)})\n`);
+    const validity = loadTestValidity(k);
     md.push(table(['Measure', 'Value'], [
+      ['Verdict', `${VALIDITY_LABEL[validity.status]}${validity.reasons.length ? `: ${validity.reasons.join('; ')}` : ''}`],
       ['Peak virtual users', String(k.peakVUs ?? k.vusMax ?? '–')],
       ['Duration', `${Math.round(k.durationSec)} s (planned ${k.plannedSec} s)`],
       ['Requests', `${k.requests} (${k.rps.toFixed(1)} per second)`],
@@ -589,7 +660,7 @@ export function buildReport(scope, id, q = {}) {
       ...(k.statuses ? [['Refused or rate-limited (403 / 429)', `${k.statuses.forbidden} / ${k.statuses.limited}`], ['Server errors (5xx) / network errors', `${k.statuses.server} / ${k.statuses.network}`]] : []),
       ...(k.droppedIterations != null ? [['Journeys k6 could not start', String(k.droppedIterations)]] : []),
       ...(k.peakJourneysPerSec != null ? [['Highest sustained throughput (5 s window)', `${k.peakJourneysPerSec.toFixed(1)} journeys/s (${(k.peakJourneysPerSec * (k.profile?.journey?.length || 1)).toFixed(0)} requests/s)`]] : []),
-      ...(k.breakpoint ? [['Breaking point', breakpointText(k.breakpoint, k.profile, k.peakJourneysPerSec)]] : []),
+      ...(k.breakpoint ? [['Breaking point', breakpointText(k.breakpoint, k.profile, k.peakJourneysPerSec, validity)]] : []),
     ]));
     const caveats = loadTestCaveats(k);
     if (caveats.length) md.push(caveats.map((c) => `- **Read with care:** ${c}`).join('\n') + '\n');
@@ -623,6 +694,7 @@ export function buildReport(scope, id, q = {}) {
   md.push('## 4. Comparison\n');
   if (!comp) md.push(scope === 'batch' ? '_No earlier batch of this plan to compare with._\n' : '_Create at least two phases to compare them side by side._\n');
   else { md.push(`${compSpec.title}.\n`); md.push(...compareMarkdown(comp)); }
+  if (baseline) md.push(...baselineMarkdown(baseline));
 
   // 5. Failures and skips
   md.push('## 5. Failures and skips\n');
@@ -675,7 +747,7 @@ export function buildReport(scope, id, q = {}) {
   const json = {
     reportId, scope, id, method: COMPARISON_METHOD, generatedAt, timezone: tz, title: data.title, verdict: v,
     groups, field, loads: loads.map((l) => ({ batchId: l.batch_id, at: l.created_at, ...l.metrics })),
-    comparison: comp,
+    comparison: comp, baseline,
     batches: data.batches.map(({ id: bid, name, kind, trigger, status, config, env, error, created_at, started_at, finished_at }) => ({ id: bid, name, kind, trigger, status, config, env, error, created_at, started_at, finished_at })),
     measurements: data.measurements,
   };

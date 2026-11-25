@@ -279,3 +279,16 @@ test('capacity: the API says which plan keeps another one waiting, in the plan c
   assert.ok(cap.warnings.some((x) => /"Full sweep" takes about/.test(x)), cap.warnings.join(' | '));
   assert.equal(typeof cap.busyPercent, 'number');
 });
+
+test('a phase can be marked as the baseline; marking another clears the first, and saving without the field keeps the mark', async () => {
+  const a = (await srv.api('POST', '/api/phases', { name: 'Good', batchIds: [], isBaseline: true })).json.id;
+  const flags = async () => Object.fromEntries((await srv.api('GET', '/api/phases')).json.map((p) => [p.name, p.is_baseline]));
+  assert.deepEqual(await flags(), { Good: 1 });
+  const b = (await srv.api('POST', '/api/phases', { name: 'Newer', batchIds: [], isBaseline: true })).json.id;
+  assert.deepEqual(await flags(), { Good: 0, Newer: 1 });
+  await srv.api('PUT', `/api/phases/${b}`, { name: 'Newer', batchIds: [] });
+  assert.equal((await flags()).Newer, 1);
+  await srv.api('PUT', `/api/phases/${b}`, { name: 'Newer', batchIds: [], isBaseline: false });
+  assert.deepEqual(await flags(), { Good: 0, Newer: 0 });
+  await srv.api('DELETE', `/api/phases/${a}`); await srv.api('DELETE', `/api/phases/${b}`);
+});

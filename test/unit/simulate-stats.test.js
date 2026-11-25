@@ -61,3 +61,16 @@ test('the headline over 10 tests: the history rule with a lead keeps false "wors
   const tight = headline({ profile: PROFILES.tight, icc: 0.5, runs: 5, tests: 10, shared: 0.5, multiple: 2, trials: 100, seed: 41 });
   assert.ok(tight.history.worse >= 0.97, `${tight.history.worse}`);
 });
+
+import { drift } from '../../scripts/simulate-stats.js';
+
+test('a slow decline: a fixed baseline catches it where the rolling reference follows it, and neither false-alarms without one', () => {
+  for (const icc of [0, 0.5]) {
+    const none = drift({ profile: PROFILES['lcp-like'], icc, runs: 5, step: 0, trials: TRIALS, seed: 50 + icc * 10 });
+    assert.ok(none.rolling <= 0.10 && none.baseline <= 0.10, JSON.stringify(none));
+  }
+  const quiet = drift({ profile: PROFILES.tight, icc: 0.5, runs: 5, step: 0.25, trials: TRIALS, seed: 52 });
+  assert.ok(quiet.baseline >= 0.97 && quiet.rolling <= 0.15, JSON.stringify(quiet));
+  const noisy = drift({ profile: PROFILES['lcp-like'], icc: 0, runs: 5, step: 0.25, trials: TRIALS, seed: 53 });
+  assert.ok(noisy.baseline >= 2 * noisy.rolling, JSON.stringify(noisy));
+});

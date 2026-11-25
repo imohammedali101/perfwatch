@@ -351,6 +351,8 @@ const savePhase = (body, id) => {
   return tx(() => {
     if (id) run('UPDATE phases SET name = ?, description = ? WHERE id = ?', name, String(body.description || '').slice(0, 500), id);
     else id = Number(run('INSERT INTO phases(name, description, created_at) VALUES (?, ?, ?)', name, String(body.description || '').slice(0, 500), now()).lastInsertRowid);
+    // One baseline at most: marking a phase clears the mark on the others. Saving without the field leaves the mark as it was.
+    if (body.isBaseline !== undefined) { if (body.isBaseline) run('UPDATE phases SET is_baseline = 0'); run('UPDATE phases SET is_baseline = ? WHERE id = ?', body.isBaseline ? 1 : 0, id); }
     run('DELETE FROM phase_batches WHERE phase_id = ?', id);
     for (const b of ids) if (get('SELECT 1 FROM batches WHERE id = ?', b)) run('INSERT INTO phase_batches(phase_id, batch_id) VALUES (?, ?)', id, b);
     return { id };

@@ -641,10 +641,10 @@ page(/^\/load\/(new|\d+)$/, async (id, q) => {
   const profiles = await api('GET', '/api/k6profiles');
   const isNew = id === 'new';
   const source = isNew && q.from ? profiles.find((p) => String(p.id) === q.from) : null; // "Clone"
-  const rec = source ? { ...source, name: `${source.name} (copy)` } : isNew ? { name: '', schedule: newSchedule(), profile: { type: 'smoke', vus: 10, durationMin: 5, rampUpMin: 1, targetRps: 10, startRps: 1, maxRps: 100, thinkMin: 1, thinkMax: 3, p95Ms: 800, p99Ms: 1500, errorPct: 1, checksPct: 99, abortOnFail: false, timeoutSec: 30, headers: {}, journey: [{ name: 'Home', method: 'GET', url: '', expectStatus: 200, expectText: '', body: '' }] } }
+  const rec = source ? { ...source, name: `${source.name} (copy)` } : isNew ? { name: '', schedule: newSchedule(), profile: { type: 'smoke', vus: 10, durationMin: 5, rampUpMin: 1, targetRps: 10, startRps: 1, maxRps: 100, thinkMin: 1, thinkMax: 3, p95Ms: 800, p99Ms: 1500, errorPct: 1, checksPct: 99, minRpsPct: 95, abortOnFail: false, timeoutSec: 30, headers: {}, journey: [{ name: 'Home', method: 'GET', url: '', expectStatus: 200, expectText: '', body: '' }] } }
     : profiles.find((p) => String(p.id) === id);
   if (!rec) throw new Error('Load test not found');
-  const p = rec.profile, sc = rec.schedule || newSchedule();
+  const p = { minRpsPct: 95, ...rec.profile }, sc = rec.schedule || newSchedule();
   const T = S.presets.k6Types;
   const num = (key, label, hint, types, step = 'any') => `<div class="field" ${types ? `data-types="${types}"` : ''}><label for="k-${key}">${label}</label><input type="number" id="k-${key}" step="${step}" min="0" value="${esc(p[key])}">${hint ? `<span class="hint">${hint}</span>` : ''}</div>`;
   const stepRow = (st, i) => `<div class="journey-row" data-row="${i}">
@@ -679,7 +679,7 @@ page(/^\/load\/(new|\d+)$/, async (id, q) => {
     <fieldset><legend>Pass limits</legend><div class="fields">
       ${num('p95Ms', '95% of responses faster than (ms)', '')}${num('p99Ms', '99% of responses faster than (ms)', '')}
       ${num('errorPct', 'Failed requests below (%)', '')}${num('checksPct', 'Checks passing at least (%)', '')}
-      ${num('timeoutSec', 'Request timeout (s)', '')}
+      ${num('timeoutSec', 'Request timeout (s)', '')}${num('minRpsPct', 'Target rate reached at least (%)', 'Below this the result is inconclusive: this computer could not offer the load.', 'constant-rate')}
       <div class="field"><label>&nbsp;</label><label class="check"><input type="checkbox" id="k-abort" ${p.abortOnFail ? 'checked' : ''}><span>Stop early if a limit fails<span class="hint">Always on for Breakpoint.</span></span></label></div>
     </div></fieldset>
     <div class="field"><label for="k-headers">Extra headers (optional)</label><textarea id="k-headers" placeholder="Authorization: Bearer test-token&#10;Accept-Language: en">${esc(Object.entries(p.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n'))}</textarea><span class="hint">One per line, as Name: value. Stored in the database in plain text, so use test credentials only.</span></div>
@@ -700,7 +700,7 @@ page(/^\/load\/(new|\d+)$/, async (id, q) => {
     const headers = {};
     for (const line of $('#k-headers').value.split('\n')) { const i = line.indexOf(':'); if (i > 0) headers[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
     const n = (k) => Number($(`#k-${k}`).value);
-    return { name: $('#k-name').value, schedule: readSchedule(form), profile: { type, vus: ['constant-rate', 'breakpoint'].includes(type) ? n('vus2') : n('vus'), durationMin: n('durationMin'), rampUpMin: n('rampUpMin'), targetRps: n('targetRps'), startRps: n('startRps'), maxRps: n('maxRps'), thinkMin: n('thinkMin'), thinkMax: n('thinkMax'), p95Ms: n('p95Ms'), p99Ms: n('p99Ms'), errorPct: n('errorPct'), checksPct: n('checksPct'), timeoutSec: n('timeoutSec'), abortOnFail: $('#k-abort').checked, permission: $('#k-perm').checked, headers, journey: readSteps() } };
+    return { name: $('#k-name').value, schedule: readSchedule(form), profile: { type, vus: ['constant-rate', 'breakpoint'].includes(type) ? n('vus2') : n('vus'), durationMin: n('durationMin'), rampUpMin: n('rampUpMin'), targetRps: n('targetRps'), startRps: n('startRps'), maxRps: n('maxRps'), thinkMin: n('thinkMin'), thinkMax: n('thinkMax'), p95Ms: n('p95Ms'), p99Ms: n('p99Ms'), errorPct: n('errorPct'), checksPct: n('checksPct'), minRpsPct: n('minRpsPct'), timeoutSec: n('timeoutSec'), abortOnFail: $('#k-abort').checked, permission: $('#k-perm').checked, headers, journey: readSteps() } };
   };
   const typeVis = () => {
     const t = $('#k-type').value;
@@ -747,7 +747,7 @@ page(/^\/reports$/, async () => {
     <a class="btn primary" href="#/phases/new">New phase</a></div>
   <section class="panel"><div class="panel-head"><h2>Phases</h2></div>
     ${phases.length ? `<div class="table-wrap"><table><thead><tr><th>Phase</th><th class="num">Batches</th><th>Covers</th><th></th></tr></thead><tbody>
-    ${phases.map((p) => `<tr><td><strong>${esc(p.name)}</strong>${p.description ? `<br><span class="faint small">${esc(p.description)}</span>` : ''}</td><td class="num">${p.batchIds.length}</td>
+    ${phases.map((p) => `<tr><td><strong>${esc(p.name)}</strong>${p.is_baseline ? ' <span class="pill ok">Baseline</span>' : ''}${p.description ? `<br><span class="faint small">${esc(p.description)}</span>` : ''}</td><td class="num">${p.batchIds.length}</td>
       <td>${p.from ? `${fmtDate(p.from, { hour: undefined, minute: undefined })} to ${fmtDate(p.to, { hour: undefined, minute: undefined })}` : '–'}</td>
       <td class="num"><div class="row" style="justify-content:flex-end"><a class="btn small" href="#/report/phase/${p.id}">Open report</a><a class="btn small" href="#/phases/${p.id}">Edit</a></div></td></tr>`).join('')}
     </tbody></table></div>` : '<p class="empty"><strong>No phases yet.</strong> Create at least two, for example "Baseline" and "After image optimisation", to compare them.</p>'}
@@ -827,6 +827,7 @@ page(/^\/phases\/(new|\d+)$/, async (id) => {
   <form class="panel" id="phase-form">
     <div class="fields"><div class="field"><label for="p-name">Phase name</label><input type="text" id="p-name" value="${esc(ph.name)}" placeholder="Baseline, before changes"></div>
       <div class="field" style="grid-column: span 2"><label for="p-desc">Notes (shown in the report)</label><input type="text" id="p-desc" value="${esc(ph.description || '')}" placeholder="Old image pipeline, CDN off"></div></div>
+    <label class="check" style="margin-bottom:10px"><input type="checkbox" id="p-base" ${ph.is_baseline ? 'checked' : ''}><span>Use as the known-good baseline<span class="hint">Batch reports are also judged against this phase, so a slow drift cannot become the new normal. It needs at least 4 batches measured the same way. Only one phase can be the baseline.</span></span></label>
     <div class="row" style="margin-bottom:10px"><select id="p-plan" style="width:auto"><option value="">All plans and load tests</option>${plans.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>
       <label class="check"><input type="checkbox" id="p-good" checked> Only complete and partial batches</label><span class="spacer"></span>
       <button type="button" class="small" data-act="all">Tick all shown</button><button type="button" class="small" data-act="none">Clear all shown</button></div>
@@ -857,7 +858,7 @@ page(/^\/phases\/(new|\d+)$/, async (id) => {
   $('#phase-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      const r = await api(isNew ? 'POST' : 'PUT', isNew ? '/api/phases' : `/api/phases/${id}`, { name: $('#p-name').value, description: $('#p-desc').value, batchIds: [...chosen] });
+      const r = await api(isNew ? 'POST' : 'PUT', isNew ? '/api/phases' : `/api/phases/${id}`, { name: $('#p-name').value, description: $('#p-desc').value, isBaseline: $('#p-base').checked, batchIds: [...chosen] });
       toast('Phase saved. Its report is recalculated from the raw runs.');
       location.hash = `#/report/phase/${r.id}`;
     } catch (err) { fail(err); }

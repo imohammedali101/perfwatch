@@ -88,6 +88,26 @@ export function againstHistory({ profile, icc, runs, history, multiple, trials, 
 }
 
 /**
+ * Slow decline: `baseline` batches measured before it began, then `history` batches that each drift a further `step` × the
+ * minimum change, then the batch under test. The rolling reference (the previous `history` batches) follows the decline; the
+ * baseline does not. Returns how often each calls the last batch Worse (with step 0 these are false alarms).
+ */
+export function drift({ profile, icc, runs, step, history = 12, baseline = 6, trials, seed }) {
+  const rand = mulberry32(seed), norm = normalFrom(rand);
+  const batch = (shift) => runsOf(profile, icc, newBatchEffect(profile, icc, norm), runs, rand, norm, shift);
+  const per = step * profile.def.mde;
+  let rolling = 0, fixed = 0;
+  for (let t = 0; t < trials; t++) {
+    const base = Array.from({ length: baseline }, () => median(batch(0)));
+    const recent = Array.from({ length: history }, (_, i) => median(batch(per * (i + 1))));
+    const now = batch(per * (history + 1));
+    if (assessAgainstHistory(profile.def, recent, now).assessment === 'Worse') rolling++;
+    if (assessAgainstHistory(profile.def, base, now).assessment === 'Worse') fixed++;
+  }
+  return { rolling: rolling / trials, baseline: fixed / trials };
+}
+
+/**
  * The report's headline over `tests` tests measured in the same two batches (their batch effects share `shared` of their
  * variance, since one batch's machine load hits all its tests). 'current' is today's rule: tests whose LCP row is Worse
  * against tests that are Better, `worse > better`. 'counted' is the candidate: the label needs a meaningful lead.
@@ -128,7 +148,7 @@ export function headline({ profile, icc, runs, tests, shared, multiple, trials, 
 export const GRID = { icc: [0, 0.2, 0.5, 0.8], runs: [5, 7], multiples: [0, 1, 2, 3] };
 
 export function runAll({ trials = 2000, seed = 1 } = {}) {
-  const result = { trials, seed, single: [], phase: [], history: [], headline: [] };
+  const result = { trials, seed, single: [], phase: [], history: [], headline: [], drift: [] };
   let s = seed;
   for (const [name, profile] of Object.entries(PROFILES)) {
     for (const icc of GRID.icc) for (const runs of GRID.runs) {
@@ -146,6 +166,7 @@ export function runAll({ trials = 2000, seed = 1 } = {}) {
       for (const m of GRID.multiples) row[m] = againstHistory({ profile, icc, runs: 5, history, multiple: m, trials, seed: s++ });
       result.history.push(row);
     }
+    for (const icc of [0, 0.5]) for (const step of [0, 0.25]) result.drift.push({ profile: name, icc, step, ...drift({ profile, icc, runs: 5, step, trials, seed: s++ }) });
     for (const icc of GRID.icc) for (const shared of [0, 0.5]) {
       const row = { profile: name, icc, shared, tests: 10, runs: 5 };
       for (const m of [0, 2]) row[m] = headline({ profile, icc, runs: 5, tests: 10, shared, multiple: m, trials: Math.max(200, Math.round(trials / 4)), seed: s++ });
@@ -169,6 +190,10 @@ export function render(res) {
     'No real change: how often the headline says "worse" (wrongly), by rule. Every test shifted by 2x: how often it says "worse" (rightly). `current` = single batches pooled, worse tests outnumber better tests; `counted` = the same with a lead of at least max(2, 20% of tests); `history` = each test against 8 earlier batches (the report\'s rule), same lead.', '',
     '| metric | ICC | shared load | current: false "worse" | counted: false "worse" | history: false "worse" | current: detects | history: detects |', '|---|---|---|---|---|---|---|---|');
   for (const r of res.headline) out.push(`| ${r.profile} | ${r.icc} | ${r.shared} | ${pct(r[0].current.worse)} | ${pct(r[0].counted.worse)} | ${pct(r[0].history.worse)} | ${pct(r[2].current.worse)} | ${pct(r[2].history.worse)} |`);
+  out.push('', '## Slow decline: rolling reference against a fixed baseline', '',
+    'The page loses `step` × the minimum change per batch for 12 batches after a 6-batch baseline; the last batch is 13 steps down. How often each reference calls it Worse. Step 0 is no change (false alarms).', '',
+    '| metric | ICC | step per batch | rolling reference (12 batches) | baseline (6 batches) |', '|---|---|---|---|---|');
+  for (const r of res.drift) out.push(`| ${r.profile} | ${r.icc} | ${r.step}x | ${pct(r.rolling)} | ${pct(r.baseline)} |`);
   return out.join('\n');
 }
 

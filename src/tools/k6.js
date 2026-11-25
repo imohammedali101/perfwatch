@@ -44,6 +44,7 @@ export function normalizeProfile(input = {}) {
     p99Ms: clampNum(input.p99Ms, 1500, 1, 600000),
     errorPct: clampNum(input.errorPct, 1, 0, 100),
     checksPct: clampNum(input.checksPct, 99, 0, 100),
+    minRpsPct: clampNum(input.minRpsPct, 95, 50, 100), // constant-rate: share of the target rate that must be reached for the result to count
     abortOnFail: !!input.abortOnFail,
     permission: !!input.permission,
     timeoutSec: clampNum(input.timeoutSec, 30, 1, 300),
@@ -155,6 +156,32 @@ export function breakpointResult(p, s) {
   const stopped = failed.length > 0 && s.durationSec < hold - 1;
   const jps = p.startRps + ((p.maxRps - p.startRps) * Math.min(s.durationSec, hold)) / hold;
   return { stopped, atSec: Math.round(s.durationSec), journeysPerSec: jps, requestsPerSec: jps * p.journey.length, failed };
+}
+
+/**
+ * One verdict for a finished load test, from what was measured:
+ *   valid        the site was measured and every limit held;
+ *   failed       the site was measured and a limit failed (or a breakpoint stopped the ramp);
+ *   inconclusive this computer, the CDN or the host's protection shaped the result, so it says nothing reliable about the site.
+ * `k` is the stored k6 metrics (summary plus generator, profile, breakpoint). Pure: old stored results get a verdict too.
+ */
+export function loadTestValidity(k) {
+  const reasons = [];
+  const g = k.generator;
+  if (g?.cpuAvg >= 80 || g?.cpuMax >= 95) reasons.push(`this computer's CPU was ${g.cpuAvg >= 80 ? `${g.cpuAvg}% on average` : `${g.cpuMax}% at its peak`}, so response times may measure it instead of the site`);
+  if (k.droppedIterations > 0 && !k.breakpoint?.stopped) reasons.push(`${k.droppedIterations} journeys could not be started, so the planned load was not reached`);
+  const p = k.profile;
+  if (p?.type === 'constant-rate' && k.durationSec > 0 && Number.isFinite(k.iterations)) {
+    const want = Number(p.targetRps), got = k.iterations / k.durationSec, need = (Number(p.minRpsPct) || 95) / 100;
+    if (want > 0 && got < want * need) reasons.push(`only ${got.toFixed(1)} journeys/s were completed against a target of ${want}/s`);
+  }
+  const refused = (k.statuses?.forbidden || 0) + (k.statuses?.limited || 0);
+  if (refused) reasons.push(`the host refused or rate-limited ${refused} requests (403/429)`);
+  const c = k.cache, total = c ? c.hit + c.miss + c.unknown : 0;
+  if (total && c.hit / total > 0.5) reasons.push(`${Math.round((c.hit / total) * 100)}% of responses came from a CDN cache`);
+  if (reasons.length) return { status: 'inconclusive', reasons };
+  const failed = k.thresholdsPassed === false || !!k.breakpoint?.stopped;
+  return { status: failed ? 'failed' : 'valid', reasons: [] };
 }
 
 export async function k6Version(k6Path) {

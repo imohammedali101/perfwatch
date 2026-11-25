@@ -19,7 +19,7 @@ const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ?
 const JSON_OUT = arg('json') ? path.resolve(arg('json')) : null;
 const QUICK = process.argv.includes('--quick');
 process.env.PERFWATCH_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'pw-k6cap-'));
-const { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult } = await import('../src/tools/k6.js');
+const { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult, loadTestValidity } = await import('../src/tools/k6.js');
 const { loadTestCaveats } = await import('../src/reports.js');
 const K6 = process.env.PERFWATCH_K6_PATH || 'k6';
 const version = await k6Version(K6);
@@ -68,6 +68,7 @@ async function exp(name, input) {
   const row = { name, type: profile.type, plannedSec: plan.seconds, wallSec: Math.round((Date.now() - t0) / 1000), exit: r.exitCode, error: r.error, requests: s.requests, rps: s.rps && +s.rps.toFixed(1), peakVUs: s.vusMax,
     p95Ms: s.latency?.p95 && +s.latency.p95.toFixed(1), errorRate: s.errorRate, dropped: s.droppedIterations, statuses: s.statuses, cache: s.cache, generator: r.generator, k6MemMB: memPeak ? Math.round(memPeak) : null,
     peakJourneysPerSec: r.peakThroughput && +r.peakThroughput.toFixed(1), warningLines: lines.length, caveats: loadTestCaveats({ ...s, generator: r.generator }), breakpoint: breakpointResult(profile, r.summary) };
+  row.validity = r.summary ? loadTestValidity({ ...s, generator: r.generator, profile, breakpoint: row.breakpoint }) : null;
   experiments.push(row);
   console.log(`\n=== ${name}: ${row.requests} requests, ${row.rps}/s, p95 ${row.p95Ms} ms, dropped ${row.dropped}, CPU avg ${row.generator?.cpuAvg}%, k6 memory ${row.k6MemMB ?? '–'} MB, ${row.wallSec}s`);
   return { r, s, row, lines, profile };
@@ -85,6 +86,7 @@ const T = QUICK ? 0.25 : 0.5; // minutes of hold for the timed tests
 { // 3. constant rate: hits the target with the default settings
   const { row } = await exp('constant-rate', { type: 'constant-rate', vus: 50, durationMin: T, targetRps: 20, thinkMin: 1, thinkMax: 3, journey: [{ name: 'A', url: `${base}/fast` }, { name: 'B', url: `${base}/fast` }] });
   const want = 40, got = row.rps;
+  check('constant rate on a healthy generator reads Valid', row.validity?.status === 'valid', `${row.validity?.status} ${(row.validity?.reasons || []).join('; ')}`);
   check('constant rate delivers its target (pauses ignored)', Math.abs(got - want) / want <= 0.05 && row.dropped === 0, `${got}/s of ${want}/s, ${row.dropped} dropped`);
 }
 { // 4. breakpoint against known capacity
@@ -92,12 +94,14 @@ const T = QUICK ? 0.25 : 0.5; // minutes of hold for the timed tests
   const { row, s } = await exp('breakpoint', { type: 'breakpoint', vus: 300, durationMin: 1, startRps: 10, maxRps: 200, p95Ms: 300, p99Ms: 5000, errorPct: 5, timeoutSec: 10, journey: [{ name: 'Cap', url: `${base}/cap` }] });
   const real = bestWindow(truth.cap), est = row.peakJourneysPerSec;
   check('breakpoint stopped itself when the limit failed', row.breakpoint?.stopped === true, `stopped at ${row.breakpoint?.atSec} s, offering ${row.breakpoint?.journeysPerSec?.toFixed(0)} journeys/s`);
+  check('breakpoint reads Failed (valid measurement, limit crossed) or Inconclusive with a reason, never silently Valid', ['failed', 'inconclusive'].includes(row.validity?.status) && (row.validity.status === 'failed' || row.validity.reasons.length > 0), `${row.validity?.status} ${(row.validity?.reasons || []).join('; ')}`);
   check('breakpoint capacity matches the server\'s own best 5 s window (±10%)', est && Math.abs(est - real) / real <= 0.10, `PerfWatch ${est}/s, server saw ${real.toFixed(1)}/s`);
 }
 { // 5. rate limiting is counted and explained
   const before = { ...truth.limited };
   const { row, s } = await exp('rate-limited', { type: 'constant-rate', vus: 100, durationMin: QUICK ? 0.15 : 0.3, targetRps: 60, errorPct: 100, checksPct: 0, journey: [{ name: 'Lim', url: `${base}/limited` }] });
   const serverRefused = truth.limited.refused - before.refused, kRefused = row.statuses?.limited ?? 0;
+  check('a rate-limited test reads Inconclusive', row.validity?.status === 'inconclusive', `${row.validity?.status}`);
   check('429 answers are counted exactly (±3%)', serverRefused > 50 && Math.abs(kRefused - serverRefused) / serverRefused <= 0.03, `k6 counted ${kRefused}, server sent ${serverRefused}`);
   check('the report warns that the host rate-limited the test', row.caveats.some((c) => /rate-limited/.test(c)), row.caveats.find((c) => /rate-limited/.test(c)) || 'no warning');
 }
@@ -105,6 +109,7 @@ const T = QUICK ? 0.25 : 0.5; // minutes of hold for the timed tests
   const before = { ...truth.cdn };
   const { row } = await exp('cdn-cache', { type: 'constant-rate', vus: 50, durationMin: QUICK ? 0.15 : 0.25, targetRps: 40, journey: [{ name: 'Cdn', url: `${base}/cdn` }] });
   const hit = truth.cdn.hit - before.hit, miss = truth.cdn.miss - before.miss;
+  check('a test answered mostly by a CDN reads Inconclusive', row.validity?.status === 'inconclusive', `${row.validity?.status}`);
   check('cache hits and misses are counted exactly (±3%)', Math.abs(row.cache.hit - hit) / hit <= 0.03 && Math.abs(row.cache.miss - miss) / Math.max(1, miss) <= 0.1, `k6 hit ${row.cache.hit} / miss ${row.cache.miss}; server hit ${hit} / miss ${miss}`);
   check('the report warns that mostly the CDN was measured', row.caveats.some((c) => /CDN cache/.test(c)), row.caveats.find((c) => /CDN cache/.test(c)) || 'no warning');
 }

@@ -9,7 +9,7 @@ import { DEVICES, NETWORKS } from './presets.js';
 import { runLighthouse } from './tools/lighthouse.js';
 import { cleanupOrphans } from './tools/procs.js';
 import { runPsi, getCrux } from './tools/google.js';
-import { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult } from './tools/k6.js';
+import { normalizeProfile, buildPlan, runK6, k6Version, breakpointResult, loadTestValidity } from './tools/k6.js';
 import { connectRegion, disconnectRegion, exitInfo, checkReachable } from './tools/region.js';
 import { safeRmSync, fetchWithTimeout, shortUrl, originOf } from './util.js';
 import { crawl } from './tools/crawl.js';
@@ -475,11 +475,13 @@ async function runBatch(b) {
       onLine: (l) => L(`k6: ${l}`, 'warn'),
     });
     const metrics = r.summary ? { ...r.summary, type: k6cfg.profile.type, peakVUs: k6Plan.peakVUs, plannedSec: k6Plan.seconds, exitCode: r.exitCode, profile: k6cfg.profile, generator: r.generator, peakJourneysPerSec: r.peakThroughput, breakpoint: breakpointResult(normalizeProfile(k6cfg.profile), r.summary) } : null;
+    if (metrics) metrics.validity = loadTestValidity(metrics);
     const artifact = metrics ? writeArtifact(id, `k6-${st.id}`, metrics) : null;
     saveMeasurement({ batchId: id, stepId: st.id, tool: 'k6', url: k6cfg.profile.journey?.[0]?.url, device: k6cfg.profile.type, network: '-', region: 'local',
       ok: !!r.summary && !r.error, metrics, env: { k6: env.k6, durationSec: (Date.now() - started) / 1000 }, artifact, error: r.error });
     if (!r.summary) markStep(st.id, ctx.cancelled ? 'cancelled' : 'failed', { reason: r.error || 'No summary produced', runs_failed: 1 });
     else if (r.error) markStep(st.id, ctx.cancelled ? 'cancelled' : 'partial', { reason: r.error, runs_done: 1 });
+    else if (metrics.validity.status === 'inconclusive') markStep(st.id, 'partial', { reason: `Inconclusive: ${metrics.validity.reasons[0]}`, runs_done: 1 });
     else markStep(st.id, r.summary.thresholdsPassed ? 'done' : 'partial', { reason: r.summary.thresholdsPassed ? null : 'One or more thresholds failed', runs_done: 1 });
     safeRmSync(path.join(DIRS.tmp, `k6-${id}`));
   }

@@ -36,7 +36,7 @@ test('v1 → v2 moves executables to local-config.json, keeps other settings, ba
   const r = open(dir);
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout.trim().split('\n').pop());
-  assert.equal(out.v, '4');
+  assert.equal(out.v, '5');
   assert.equal(out.s.k6Path, '/opt/k6');
   assert.equal(out.s.regions[0].id, 'vpn-nl');
   assert.equal(out.s.psiDailyBudget, 7);
@@ -53,7 +53,7 @@ test('a fresh database ends up at the current version without a backup', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perfwatch-mig-'));
   const r = open(dir);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).v, '4');
+  assert.equal(JSON.parse(r.stdout.trim().split('\n').pop()).v, '5');
   assert.deepEqual(fs.readdirSync(path.join(dir, 'backups')), []);
 });
 
@@ -91,4 +91,16 @@ test('v3 → v4 gives load tests a schedule column and keeps the saved load test
   assert.ok(check.prepare('PRAGMA table_info(k6_profiles)').all().some((c) => c.name === 'schedule'));
   assert.deepEqual(check.prepare('SELECT name, schedule FROM k6_profiles').all().map((r) => [r.name, r.schedule]), [['Smoke', null]]);
   assert.ok(fs.readdirSync(path.join(dir, 'backups')).some((f) => f.startsWith('pre-migration-v3-')));
+});
+
+test('v4 → v5 adds the baseline mark to phases; existing phases are not baselines', () => {
+  const dir = oldDb(4, (db) => {
+    db.exec('CREATE TABLE phases (id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT, created_at TEXT)');
+    db.exec("INSERT INTO phases(name) VALUES ('Before the redesign'); INSERT INTO settings VALUES ('psiDailyBudget', '7')");
+  });
+  const r = open(dir);
+  assert.equal(r.status, 0, r.stderr);
+  const check = new DatabaseSync(path.join(dir, 'perfwatch.db'));
+  assert.deepEqual(check.prepare('SELECT name, is_baseline FROM phases').all().map((x) => [x.name, x.is_baseline]), [['Before the redesign', 0]]);
+  assert.ok(fs.readdirSync(path.join(dir, 'backups')).some((f) => f.startsWith('pre-migration-v4-')));
 });

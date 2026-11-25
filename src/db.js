@@ -27,7 +27,7 @@ PRAGMA busy_timeout = 5000;`);
 
 // The CREATE statements below are the version 1 schema and never change. Later versions are
 // reached through MIGRATIONS, so new and old databases end up identical.
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 if (!READ_ONLY) db.exec(`
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -120,6 +120,11 @@ const MIGRATIONS = [
     version: 4,
     name: 'Load tests can run on their own schedule',
     up() { db.exec('ALTER TABLE k6_profiles ADD COLUMN schedule TEXT'); }, // NULL = manual only
+  },
+  {
+    version: 5,
+    name: 'A phase can be marked as the known-good baseline that batch reports are also judged against',
+    up() { db.exec('ALTER TABLE phases ADD COLUMN is_baseline INTEGER NOT NULL DEFAULT 0'); },
   },
 ];
 
