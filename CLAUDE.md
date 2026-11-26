@@ -18,4 +18,5 @@ Rules:
 - A schema change needs a MIGRATIONS entry, a SCHEMA_VERSION bump and a migration test; a missed bump makes existing databases refuse to start.
 - Ad-hoc scripts that import src/db.js must set PERFWATCH_DATA to a temp folder first (importing migrates the real database).
 - Edit files with the editor tools, not shell heredocs (they strip backslashes and expand backticks).
+- When you add or rename a UI control, add or update its step in `public/assets/guide.js`; a browser test fails if a guide step no longer finds its element.
 - Start, stop and check commands (verified on Windows) are in CMD.md. The server is one process; its pid is in data/instance.pid.

@@ -156,6 +156,10 @@ Every report has the same structure:
 
 Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row per run). The overall report takes a date range and can be limited to one site or one plan. A report covers up to 60,000 runs (about 78 days of 15-minute batches with 3 pages). For longer periods, choose a shorter range or a phase.
 
+### Guide inside the app
+
+The **Guide** button (bottom right of every page, or press `?`) explains the page you are on in a few lines per control. Switch **Highlight** on to outline and number those controls on the page, or off to read the list only. **Start tour** walks through them one by one with a spotlight; `Esc` closes the guide. The **Guide** entry in the menu opens the full manual: quick start, how to read the Data quality labels and the verdicts (*Within noise*, *indicative*, *Not comparable*), the baseline, the load-test verdicts and a glossary. The guide text lives in `public/assets/guide.js`.
+
 ## Load tests (k6)
 
 **Load tests → New load test.** Build a *journey*: the requests each simulated user makes, with pauses, an expected status code and optionally text the page must contain.

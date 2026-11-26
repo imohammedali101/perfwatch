@@ -109,6 +109,8 @@ A route table over `node:http`. Order of checks: `Host` allow-list (421) → URL
 ### 5.3 Dashboard (`public/`)
 Plain JavaScript, hash router, inline SVG charts, no build. Polls `/api/status` while open (2 s on Overview).
 
+**Guide (`public/assets/guide.js`, loaded before `app.js`):** a fixed Guide button and a non-modal panel. Per route it holds `{ name, intro, steps: [{ sel, title, text, optional }] }`; steps whose element is not visible are skipped. *Highlight* outlines and numbers the controls (badges are clamped to the viewport width so an element scrolled inside a table cannot widen the page); *Start tour* spotlights one step at a time; state is kept in `localStorage` (try/catch). The router sets `#view[data-ready]` after drawing a page and removes it before the next; a `MutationObserver` on that attribute makes the guide re-read the page. The manual on `#/guide` is `PWGuide.manual()`. `test/e2e/browser-smoke.test.js` opens every page and fails when a non-optional step no longer finds its element. Quality-flag pills in the Results table use the short label that `labGroups` attaches to each flag (`flag.short`); the long `text` is for reports and tooltips.
+
 ### 5.4 Scheduler (`scheduler.js`)
 - `scheduledJobs()` lists enabled plans and load tests with an enabled schedule; the slot key is the plan id or `k6:<id>`, so slot ids never collide.
 - A schedule is an interval (`minuteOfDay % intervalMin`) or times of day, on chosen weekdays, in a named timezone. `slotFor` returns a wall-clock slot id (`3@2026-10-17T09:15`): a repeated hour at a daylight-saving change maps to the same id, a missing hour never matches.
@@ -313,6 +315,7 @@ Memory is judged by `scripts/soak-judge.js` on retained memory after a forced co
 | A device or network profile | `presets.js` |
 | A lab metric | `presets.js` (`METRICS`), `tools/lhr.js` (`extractMetrics`), the columns in `reports.js` and `app.js` |
 | A measurement tool | A module in `tools/`, a step type in `runner.js`, a `tool` value, a report section, a limit in `stallSeconds` |
+| A UI control |  A step in `public/assets/guide.js` (the browser test checks it) |
 | A schema change | A `MIGRATIONS` entry, bump `SCHEMA_VERSION`, a migration test |
 | An API route | `route(...)` in `server.js`, validation in the handler, an integration test |
 
