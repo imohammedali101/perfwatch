@@ -201,7 +201,7 @@ test('the Guide: every step finds its element, highlight toggles, the tour compl
         assert.deepEqual(info.missing, [], `${at}: guide steps whose element is missing`);
         assert.deepEqual(info.shortText, [], `${at}: guide text too long`);
         // open, highlight on, marks match the steps
-        if (!(await page.$eval('#guide-panel', (p) => !p.hidden))) await page.click('#guide-btn');
+        if (!(await page.$eval('#guide-panel', (p) => !p.hidden))) await page.keyboard.press('?'); // the ? key opens the panel; the corner button starts a tour
         assert.equal(await page.$eval('#guide-btn', (b) => b.getAttribute('aria-expanded')), 'true');
         if (!(await page.$eval('#guide-panel input[data-g="hl"]', (i) => i.checked))) await page.click('#guide-panel input[data-g="hl"]');
         assert.equal(await page.$$eval('.guide-badge', (b) => b.length), info.total, `${at}: one badge per visible step`);
@@ -221,24 +221,56 @@ test('the Guide: every step finds its element, highlight toggles, the tour compl
         assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
       }
     }
-    // Arrow keys, the Tour name, the Close button, and the Tour button on the Guide page
-    at = 'tour keys';
+    // One tour across the pages: where it starts, how it moves, how it ends
+    at = 'tour';
     await page.setViewport({ width: 1350, height: 900 });
     assert.match(await page.$eval('#guide-btn', (b) => b.textContent), /Tour/);
-    assert.equal(await page.evaluate(() => location.hash), '#/guide'); // the loop above ended on the Guide page
-    await page.evaluate(() => { window.scrollTo(0, 0); });
-    await page.click('[data-act="guide-tour"]');
-    const stepNo = () => page.$eval('#guide-panel .guide-card .muted', (n) => Number(n.textContent.match(/Step (\d+)/)[1]));
-    assert.equal(await stepNo(), 1, 'the Tour button on the Guide page starts at step 1');
-    await page.keyboard.press('ArrowRight');
-    assert.equal(await stepNo(), 2, 'Right arrow goes next');
-    await page.keyboard.press('ArrowLeft');
-    assert.equal(await stepNo(), 1, 'Left arrow goes back');
-    await page.keyboard.press('ArrowLeft');
-    assert.equal(await stepNo(), 1, 'Left arrow stops at the first step');
+    const visit = async (h) => {
+      const prev = await page.$eval('#view', (el) => el.dataset.ready || '');
+      await page.evaluate((x) => { location.hash = x; }, h);
+      if (prev) await page.waitForFunction((p) => { const v = document.querySelector('#view'); return v.dataset.ready && v.dataset.ready !== p; }, { timeout: 30000 }, prev);
+    };
+    const label = () => page.$eval('#guide-panel .guide-card .muted', (n) => n.textContent).catch(() => '');
+    const until = (re) => page.waitForFunction((src) => new RegExp(src).test((document.querySelector('#guide-panel .guide-card .muted') || {}).textContent || ''), { timeout: 30000 }, re.source);
+    const hash = () => page.evaluate(() => location.hash);
+    assert.equal(await page.$$eval('.guide-manual #g-run', (n) => n.length), 0, 'no Starting and stopping section');
+    assert.equal(await hash(), '#/guide');
+    assert.equal(await page.$eval('[data-act="guide-tour"]', (b) => b.textContent.trim()), 'Take a Tour');
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.click('[data-act="guide-tour"]'); // the Guide page starts the walk from the Overview
+    await until(/Step 1 of \d+ on Overview \(page 1 of 10\)/);
+    assert.equal(await hash(), '#/');
+    await page.keyboard.press('ArrowRight'); await until(/Step 2 of/);
+    await page.keyboard.press('ArrowLeft'); await until(/Step 1 of/);
+    await page.keyboard.press('ArrowLeft'); assert.match(await label(), /Step 1 of/, 'Left stops at the very first step');
+    // from Plans: starts at step 1 of Plans, the button restarts it, Next crosses into the next page and Back returns
+    await visit('#/plans');
+    await page.click('#guide-btn'); await until(/Step 1 of \d+ on Plans \(page 1 of 9\)/);
+    await page.click('#guide-btn'); await until(/Step 1 of \d+ on Plans/);
+    assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), false, 'pressing the Tour button again does not close it');
+    const n = Number((await label()).match(/of (\d+) on/)[1]);
+    for (let i = 0; i < n - 1; i++) await page.click('#guide-panel [data-g="next"]');
+    await until(new RegExp(`Step ${n} of ${n} on Plans`));
+    await page.click('#guide-panel [data-g="next"]'); await until(/Step 1 of \d+ on Plan form \(page 2 of 9\)/);
+    assert.equal(await hash(), '#/plans/new');
+    await page.click('#guide-panel [data-g="prev"]'); await until(new RegExp(`Step ${n} of ${n} on Plans`));
+    assert.equal(await hash(), '#/plans');
+    // a hand-made page change ends the tour
+    await visit('#/settings');
+    assert.equal(await page.$('#guide-panel .guide-card'), null, 'leaving by hand ends the tour');
+    // the whole walk reaches the Guide page and Done ends it
+    await visit('#/');
+    await page.click('#guide-btn'); await until(/on Overview/);
+    for (let i = 0; i < 150 && !(await page.$('#guide-panel [data-g="end"].primary')); i++) { await page.keyboard.press('ArrowRight'); await new Promise((r) => setTimeout(r, 120)); }
+    await until(/on Guide \(page 10 of 10\)/);
+    assert.equal(await hash(), '#/guide');
+    await page.click('#guide-panel [data-g="end"].primary');
+    assert.equal(await page.$('#guide-panel .guide-card'), null, 'Done ends the tour');
+    await page.click('#guide-btn'); await until(/on Guide/);
     await page.click('#guide-panel .guide-head button.small[data-g="close"]');
     assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, 'Close hides the panel');
     assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
+    assert.equal(await page.$eval('#guide-spot', (x) => x.hidden), true);
     assert.deepEqual(problems, []);
   } catch (e) { await saveEvidence(page, 'guide', problems, e); throw e; }
   await page.close();

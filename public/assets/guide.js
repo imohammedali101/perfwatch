@@ -89,7 +89,6 @@
       { sel: '#g-base', title: 'Baseline', text: 'How a known-good phase stops a slow decline from becoming normal.' },
       { sel: '#g-load', title: 'Load tests', text: 'Valid, Failed and Inconclusive, and which test type to use when.' },
       { sel: '#g-gloss', title: 'Glossary', text: 'Median, CV, P95, LCP, TBT, CLS, phase, CDN and ICC in plain words.' },
-      { sel: '#g-run', title: 'Starting and stopping', text: 'The commands are in CMD.md. Scheduled runs only happen while PerfWatch runs.' },
     ] },
   ];
 
@@ -143,14 +142,14 @@
 <tr><td>CDN</td><td>A network that serves cached copies of your site from nearby. A load test answered by the CDN measures the CDN, not your server.</td></tr>
 <tr><td>ICC</td><td>How much of the variation is shared by all runs in one batch (same machine load, same server state). High means one batch is weak evidence.</td></tr>
 </tbody></table></div>
-<h2 id="g-run">Starting and stopping</h2>
-<p>PerfWatch is one program. Start, background start, stop and health check commands are in <code>CMD.md</code> in the project folder. Scheduled runs only happen while it is running.</p>
 </div>`;
 
   // ---------- state ----------
   const load = () => { try { return JSON.parse(localStorage.getItem(STORE) || '{}'); } catch { return {}; } };
   const save = (patch) => { try { localStorage.setItem(STORE, JSON.stringify({ ...load(), ...patch })); } catch { /* storage unavailable */ } };
-  const st = { open: !!load().open, highlight: load().highlight !== false, steps: [], page: null, tour: -1 };
+  const st = { open: !!load().open, highlight: load().highlight !== false, steps: [], page: null, tour: -1, tourPages: [], tourAt: 0, moving: 0 };
+  // One tour across the pages that need no database id, in menu order. It starts on the page you are on.
+  const TOUR = ['/', '/plans', '/plans/new', '/results', '/load', '/load/new', '/reports', '/phases/new', '/settings', '/guide'];
 
   // ---------- elements ----------
   const el = (tag, attrs = {}, html = '') => { const n = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); n.innerHTML = html; return n; };
@@ -163,6 +162,7 @@
 
   const visible = (n) => n && n.getClientRects().length > 0 && getComputedStyle(n).visibility !== 'hidden';
   const pathOf = () => (location.hash || '#/').slice(1).split('?')[0];
+  const routeNow = () => pathOf() || '/';
   const escText = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
   /** Steps of the current page whose element is on screen now. */
@@ -221,12 +221,13 @@
     const head = `<div class="guide-head"><strong>Tour${page ? `: ${escText(page.name)}` : ''}</strong><span class="guide-close"><button type="button" class="small" data-g="close">Close</button><button type="button" class="guide-x" data-g="close" aria-label="Close tour">&times;</button></span></div>`;
     const sw = `<label class="guide-switch"><input type="checkbox" role="switch" data-g="hl" ${st.highlight ? 'checked' : ''}><span>Highlight <b>${st.highlight ? 'on' : 'off'}</b></span></label>`;
     let body;
-    if (!page) body = '<p class="muted small">No guide for this page. The full manual covers every screen.</p>';
+    if (st.moving) body = '<p class="muted small">Opening the next page…</p>';
+    else if (!page) body = '<p class="muted small">No guide for this page. The full manual covers every screen.</p>';
     else if (st.tour >= 0 && st.steps[st.tour]) {
-      const s = st.steps[st.tour], n = st.steps.length;
-      body = `<div class="guide-card"><div class="muted small">Step ${st.tour + 1} of ${n}</div><h3>${escText(s.title)}</h3><p>${escText(s.text)}</p>
-        <div class="guide-nav"><button type="button" class="small" data-g="prev" ${st.tour === 0 ? 'disabled' : ''}>Back</button>
-        <button type="button" class="small primary" data-g="${st.tour === n - 1 ? 'end' : 'next'}">${st.tour === n - 1 ? 'Done' : 'Next'}</button>
+      const s = st.steps[st.tour], n = st.steps.length, multi = st.tourPages.length > 1, finish = st.tourAt >= st.tourPages.length - 1 && st.tour === n - 1;
+      body = `<div class="guide-card"><div class="muted small">Step ${st.tour + 1} of ${n} on ${escText(page.name)}${multi ? ` (page ${st.tourAt + 1} of ${st.tourPages.length})` : ''}</div><h3>${escText(s.title)}</h3><p>${escText(s.text)}</p>
+        <div class="guide-nav"><button type="button" class="small" data-g="prev" ${st.tour === 0 && st.tourAt === 0 ? 'disabled' : ''}>Back</button>
+        <button type="button" class="small primary" data-g="${finish ? 'end' : 'next'}">${finish ? 'Done' : 'Next'}</button>
         <button type="button" class="small" data-g="end">Stop tour</button></div><p class="muted small">Tip: the &larr; and &rarr; keys go back and next.</p></div>`;
     } else {
       body = `<p class="small">${escText(page.intro)}</p>
@@ -240,23 +241,60 @@
   function setOpen(v, focus = true) {
     st.open = v; save({ open: v });
     if (v) { st.steps = currentSteps(); if (st.tour >= st.steps.length) st.tour = -1; }
-    else st.tour = -1;
+    else resetTour();
     render();
     if (focus) (v ? panel : btn).focus({ preventScroll: true });
   }
 
-  btn.addEventListener('click', () => setOpen(!st.open));
+  function resetTour() { st.tour = -1; st.tourPages = []; st.tourAt = 0; st.moving = 0; }
+  function endTour() { resetTour(); render(); }
+  /** Starts the tour at step 1 of a page (default: this one) and carries on through the pages after it. */
+  function startTour(from) {
+    const here = routeNow(), i = TOUR.indexOf(from || here);
+    st.open = true; save({ open: true });
+    st.tourPages = i >= 0 ? TOUR.slice(i) : [here];
+    st.tourAt = 0; st.moving = 0; st.tour = -1;
+    if (st.tourPages[0] !== here) { st.moving = 1; location.hash = '#' + st.tourPages[0]; render(); return; }
+    st.steps = currentSteps();
+    if (!st.steps.length) { render(); return go(1); } // nothing to show here: pass on to the next page
+    st.tour = 0; render(); reveal(0);
+  }
+  /** One step forward (dir 1) or back (-1); at a page's edge it moves to the neighbouring page of the tour. */
+  function go(dir) {
+    const t = st.tour + dir;
+    if (t >= 0 && t < st.steps.length) { st.tour = t; render(); reveal(t); return; }
+    const at = st.tourAt + dir;
+    if (at < 0) return;
+    if (at >= st.tourPages.length) return endTour();
+    st.tourAt = at; st.moving = dir; st.tour = -1;
+    location.hash = '#' + st.tourPages[at];
+    render();
+  }
+  /** A page of the tour is drawn: show its first (or last) step, or pass over a page with nothing to show. */
+  function arrive() {
+    st.steps = currentSteps();
+    const dir = st.moving;
+    if (!st.steps.length) {
+      const at = st.tourAt + dir;
+      if (at < 0 || at >= st.tourPages.length) return endTour();
+      st.tourAt = at; location.hash = '#' + st.tourPages[at]; return;
+    }
+    st.moving = 0; st.tour = dir > 0 ? 0 : st.steps.length - 1;
+    render(); reveal(st.tour);
+  }
+
+  btn.addEventListener('click', () => { if (st.steps.length) startTour(); else setOpen(true); });
   panel.addEventListener('click', (e) => {
     const t = e.target.closest('[data-g]');
     if (!t) return;
     const g = t.dataset.g;
     if (g === 'close') return setOpen(false);
-    if (g === 'manual') { st.tour = -1; return; }
-    if (g === 'tour') { st.tour = 0; render(); reveal(0); return; }
-    if (g === 'next') { st.tour = Math.min(st.steps.length - 1, st.tour + 1); render(); reveal(st.tour); return; }
-    if (g === 'prev') { st.tour = Math.max(0, st.tour - 1); render(); reveal(st.tour); return; }
-    if (g === 'end') { st.tour = -1; render(); return; }
-    if (g === 'step') { const i = Number(t.dataset.i); st.tour = i; render(); reveal(i); }
+    if (g === 'manual') { resetTour(); return; }
+    if (g === 'tour') return startTour();
+    if (g === 'next') return go(1);
+    if (g === 'prev') return go(-1);
+    if (g === 'end') return endTour();
+    if (g === 'step') { const i = Number(t.dataset.i); if (!st.tourPages.length) st.tourPages = [routeNow()]; st.tour = i; render(); reveal(i); }
   });
   panel.addEventListener('change', (e) => {
     if (e.target.dataset.g === 'hl') { st.highlight = e.target.checked; save({ highlight: st.highlight }); render(); }
@@ -267,22 +305,20 @@
     if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && st.open && st.tour >= 0 && !e.ctrlKey && !e.metaKey && !e.altKey
       && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) {
       e.preventDefault();
-      st.tour = e.key === 'ArrowRight' ? Math.min(st.steps.length - 1, st.tour + 1) : Math.max(0, st.tour - 1);
-      render(); reveal(st.tour); return;
+      go(e.key === 'ArrowRight' ? 1 : -1); return;
     }
     if (e.key === '?' && !e.ctrlKey && !e.metaKey && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) { e.preventDefault(); setOpen(!st.open); }
   });
 
   // The router sets data-ready after drawing each page and removes it before the next: re-read the page then.
   new MutationObserver(() => {
-    if (!view.dataset.ready) { st.steps = []; st.tour = -1; clearMarks(); spot.hidden = true; return; }
+    if (!view.dataset.ready) { st.steps = []; if (!st.moving) resetTour(); clearMarks(); spot.hidden = true; return; } // moving: the tour itself is changing page
+    if (st.moving) return arrive();
     st.steps = currentSteps();
     if (st.open) render();
   }).observe(view, { attributes: true, attributeFilter: ['data-ready'] });
   if (view.dataset.ready) st.steps = currentSteps();
   if (st.open) { st.steps = currentSteps(); render(); }
 
-  /** Opens the panel and starts the tour at step 1 (the Tour button on the Guide page). */
-  const startTour = () => { setOpen(true, false); if (st.steps.length) { st.tour = 0; render(); reveal(0); } };
   window.PWGuide = { manual: () => MANUAL, pages: PAGES, open: () => setOpen(true, false), startTour, steps: () => currentSteps().map((s) => ({ sel: s.sel, title: s.title })) };
 })();

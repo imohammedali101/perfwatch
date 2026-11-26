@@ -158,7 +158,7 @@ Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row p
 
 ### Guide inside the app
 
-The **Tour** button (bottom right of every page, or press `?`) explains the page you are on in a few lines per control. Switch **Highlight** on to outline and number those controls on the page, or off to read the list only. **Start tour** walks through them one by one with a spotlight; the right and left arrow keys go next and back, and **Close** or `Esc` closes it. The **Guide** entry in the menu opens the full manual (it has its own **Tour** button): quick start, how to read the Data quality labels and the verdicts (*Within noise*, *indicative*, *Not comparable*), the baseline, the load-test verdicts and a glossary. The guide text lives in `public/assets/guide.js`.
+The **Tour** button (bottom right of every page, or press `?`) explains the page you are on in a few lines per control. Switch **Highlight** on to outline and number those controls on the page, or off to read the list only. The **Tour** button starts a walk at step 1 of the page you are on and carries on through the pages after it (Overview, Plans, Results, Load tests, Reports, Settings, Guide), with a spotlight on each control; pressing it again restarts the walk. The right and left arrow keys go next and back, and **Close** or `Esc` closes it. The **Guide** entry in the menu opens the full manual (its **Take a Tour** button walks the whole app from the Overview): quick start, how to read the Data quality labels and the verdicts (*Within noise*, *indicative*, *Not comparable*), the baseline, the load-test verdicts and a glossary. The guide text lives in `public/assets/guide.js`.
 
 ## Load tests (k6)
 
