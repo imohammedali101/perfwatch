@@ -1,5 +1,5 @@
-// In-app guide: a Guide button (bottom right) that explains the page you are on, can outline the controls it talks about
-// (Highlight on/off), and walks through them one by one (Start tour). The full manual is the #/guide page.
+// In-app tour: a Tour button (bottom right) that explains the page you are on, can outline the controls it talks about
+// (Highlight on/off), and walks through them one by one (Start tour; Right/Left arrow keys go next/back). The full manual is the #/guide page.
 // Content is data below. A step whose element is absent on the current data (empty page, hidden field) is skipped.
 // A test (test/e2e/browser-smoke.test.js) opens every page and checks that each non-optional step still finds its element.
 (() => {
@@ -63,7 +63,6 @@
       { sel: '.page-head a.btn.primary', title: 'New phase', text: 'Tick the batches that belong together, for example "Baseline" or "After image optimisation".' },
       { sel: '#cmp-rows', title: 'Compare', text: 'Put 2 to 12 batches or phases side by side. A batch is judged against earlier batches of its plan.', optional: true },
       { sel: '#overall', title: 'Overall report', text: 'Every finished batch in a date range, with a side-by-side table of phases.' },
-      { sel: '#bundle', title: 'Export and import', text: 'Move your history to another computer as one bundle file.', optional: true },
     ] },
     { re: /^\/phases\/(new|\d+)$/, name: 'Phase form', intro: 'Tick the batches that belong to this phase. A batch can be in several phases.', steps: [
       { sel: '#p-name', title: 'Name', text: 'Shown in comparisons and reports.' },
@@ -83,19 +82,27 @@
       { sel: '#s-tz', title: 'Default timezone', text: 'Used for new schedules and for the dates in reports.' },
       { sel: '[data-act="backup"]', title: 'Backup', text: 'Writes a complete, valid copy of the database now. A daily backup is also kept.' },
     ] },
-    { re: /^\/guide$/, name: 'Guide', intro: 'The full manual. Use the contents on this page, or open the Guide button on any other page for help with that page.', steps: [] },
+    { re: /^\/guide$/, name: 'Guide', intro: 'The full manual. The tour walks through its sections. On any other page the Tour button explains that page.', steps: [
+      { sel: '#g-quick', title: 'Quick start', text: 'Four steps from a new plan to your first report.' },
+      { sel: '#g-read', title: 'Reading a result', text: 'What each Data quality label means and what to do about it.' },
+      { sel: '#g-verdict', title: 'Reading a verdict', text: 'Within noise, Better, Worse, indicative and Not comparable explained.' },
+      { sel: '#g-base', title: 'Baseline', text: 'How a known-good phase stops a slow decline from becoming normal.' },
+      { sel: '#g-load', title: 'Load tests', text: 'Valid, Failed and Inconclusive, and which test type to use when.' },
+      { sel: '#g-gloss', title: 'Glossary', text: 'Median, CV, P95, LCP, TBT, CLS, phase, CDN and ICC in plain words.' },
+      { sel: '#g-run', title: 'Starting and stopping', text: 'The commands are in CMD.md. Scheduled runs only happen while PerfWatch runs.' },
+    ] },
   ];
 
   const MANUAL = `
 <div class="panel report guide-manual">
-<h2>Quick start</h2>
+<h2 id="g-quick">Quick start</h2>
 <ol>
 <li><strong>Plans &rarr; New plan.</strong> One page, one device, one network, 5 runs. Save.</li>
 <li><strong>Overview &rarr; Run now.</strong> A batch takes a few minutes; progress shows on the Overview.</li>
 <li><strong>Open the batch</strong> for its report. Read the Summary and Data quality first.</li>
 <li><strong>Run it a few more times</strong> (or turn on a schedule). Comparisons need history: 3 earlier batches for a calibrated verdict, 4 per phase.</li>
 </ol>
-<h2>Reading a result</h2>
+<h2 id="g-read">Reading a result</h2>
 <p>Every figure is a <em>median</em> of the runs, shown with its spread. A rating colour follows Google's thresholds. The <strong>Data quality</strong> label says how far to trust the row:</p>
 <div class="table-wrap"><table><thead><tr><th>Label</th><th>Meaning</th><th>What to do</th></tr></thead><tbody>
 <tr><td>Reliable</td><td>Enough clean runs with normal variation.</td><td>Trust it.</td></tr>
@@ -107,7 +114,7 @@
 <tr><td>Page moved</td><td>The final address changed (a redirect appeared).</td><td>Check the page is the one you meant.</td></tr>
 <tr><td>Outliers / Score varies</td><td>A few extreme runs, or the score swings.</td><td>Read the median, not the max.</td></tr>
 </tbody></table></div>
-<h2>Reading a verdict</h2>
+<h2 id="g-verdict">Reading a verdict</h2>
 <div class="table-wrap"><table><thead><tr><th>You see</th><th>It means</th></tr></thead><tbody>
 <tr><td>Within noise</td><td>The change is not bigger than the normal variation. This is not "no change": the note under the table says how big a change could have been seen.</td></tr>
 <tr><td>Better / Worse</td><td>Outside the Expected range <em>and</em> bigger than the metric's minimum meaningful change.</td></tr>
@@ -117,16 +124,16 @@
 <tr><td>Not comparable</td><td>The measurement itself differs (device, throttling, Lighthouse major version). No verdict is given.</td></tr>
 <tr><td>Batches needed</td><td>How many batches per side a phase comparison needs to show the minimum change.</td></tr>
 </tbody></table></div>
-<h2>Baseline</h2>
+<h2 id="g-base">Baseline</h2>
 <p>The rolling reference follows your page, so a slow decline can become its "normal". Mark one phase of known-good batches as the <strong>baseline</strong> (Reports and phases &rarr; phase &rarr; "Use as the known-good baseline", at least 4 batches measured alike). Every batch report then has an <em>Against the baseline</em> section, including a "Gradual decline" note when recent batches have drifted.</p>
-<h2>Load tests</h2>
+<h2 id="g-load">Load tests</h2>
 <div class="table-wrap"><table><thead><tr><th>Verdict</th><th>Meaning</th></tr></thead><tbody>
 <tr><td>Valid</td><td>The site was measured and every limit held.</td></tr>
 <tr><td>Failed</td><td>The site was measured and a limit (response time, errors, checks) was not met, or a breakpoint test stopped the ramp.</td></tr>
 <tr><td>Inconclusive</td><td>Something other than the site shaped the result: this computer's CPU was saturated, journeys could not be started, the target rate was not reached, the host refused requests (403/429), or a CDN answered most of them. No capacity figure is given.</td></tr>
 </tbody></table></div>
 <p>Use <strong>Smoke</strong> first, <strong>Load</strong> regularly, <strong>Constant rate</strong> to check a target throughput, <strong>Breakpoint</strong> to find the limit, and Stress, Spike and Soak only when needed. Only test sites you own or have permission to test.</p>
-<h2>Glossary</h2>
+<h2 id="g-gloss">Glossary</h2>
 <div class="table-wrap"><table><thead><tr><th>Term</th><th>Plain meaning</th></tr></thead><tbody>
 <tr><td>Median</td><td>The middle value: half the runs were faster, half slower. Not thrown off by one bad run.</td></tr>
 <tr><td>CV</td><td>How much runs vary, as a percent of the median. Lower is steadier.</td></tr>
@@ -136,7 +143,7 @@
 <tr><td>CDN</td><td>A network that serves cached copies of your site from nearby. A load test answered by the CDN measures the CDN, not your server.</td></tr>
 <tr><td>ICC</td><td>How much of the variation is shared by all runs in one batch (same machine load, same server state). High means one batch is weak evidence.</td></tr>
 </tbody></table></div>
-<h2>Starting and stopping</h2>
+<h2 id="g-run">Starting and stopping</h2>
 <p>PerfWatch is one program. Start, background start, stop and health check commands are in <code>CMD.md</code> in the project folder. Scheduled runs only happen while it is running.</p>
 </div>`;
 
@@ -147,8 +154,8 @@
 
   // ---------- elements ----------
   const el = (tag, attrs = {}, html = '') => { const n = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); n.innerHTML = html; return n; };
-  const btn = el('button', { type: 'button', id: 'guide-btn', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'guide-panel', title: 'Guide (press ?)' }, '<span aria-hidden="true">?</span> Guide');
-  const panel = el('section', { id: 'guide-panel', role: 'dialog', 'aria-label': 'Guide', 'aria-modal': 'false', tabindex: '-1', hidden: '' });
+  const btn = el('button', { type: 'button', id: 'guide-btn', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'guide-panel', title: 'Tour (press ?)' }, '<span aria-hidden="true">?</span> Tour');
+  const panel = el('section', { id: 'guide-panel', role: 'dialog', 'aria-label': 'Tour', 'aria-modal': 'false', tabindex: '-1', hidden: '' });
   const marks = el('div', { id: 'guide-marks', 'aria-hidden': 'true' });
   const spot = el('div', { id: 'guide-spot', 'aria-hidden': 'true', hidden: '' });
   document.body.append(marks, spot, panel, btn);
@@ -211,7 +218,7 @@
     btn.classList.toggle('on', st.open);
     if (!st.open) { clearMarks(); spot.hidden = true; return; }
     const page = st.page;
-    const head = `<div class="guide-head"><strong>Guide${page ? `: ${escText(page.name)}` : ''}</strong><button type="button" class="guide-x" data-g="close" aria-label="Close guide">&times;</button></div>`;
+    const head = `<div class="guide-head"><strong>Tour${page ? `: ${escText(page.name)}` : ''}</strong><span class="guide-close"><button type="button" class="small" data-g="close">Close</button><button type="button" class="guide-x" data-g="close" aria-label="Close tour">&times;</button></span></div>`;
     const sw = `<label class="guide-switch"><input type="checkbox" role="switch" data-g="hl" ${st.highlight ? 'checked' : ''}><span>Highlight <b>${st.highlight ? 'on' : 'off'}</b></span></label>`;
     let body;
     if (!page) body = '<p class="muted small">No guide for this page. The full manual covers every screen.</p>';
@@ -220,7 +227,7 @@
       body = `<div class="guide-card"><div class="muted small">Step ${st.tour + 1} of ${n}</div><h3>${escText(s.title)}</h3><p>${escText(s.text)}</p>
         <div class="guide-nav"><button type="button" class="small" data-g="prev" ${st.tour === 0 ? 'disabled' : ''}>Back</button>
         <button type="button" class="small primary" data-g="${st.tour === n - 1 ? 'end' : 'next'}">${st.tour === n - 1 ? 'Done' : 'Next'}</button>
-        <button type="button" class="small" data-g="end">Stop tour</button></div></div>`;
+        <button type="button" class="small" data-g="end">Stop tour</button></div><p class="muted small">Tip: the &larr; and &rarr; keys go back and next.</p></div>`;
     } else {
       body = `<p class="small">${escText(page.intro)}</p>
         ${st.steps.length ? `<div class="guide-actions"><button type="button" class="small primary" data-g="tour">Start tour</button></div>
@@ -257,6 +264,12 @@
   document.addEventListener('keydown', (e) => {
     const tag = (e.target.tagName || '').toLowerCase();
     if (e.key === 'Escape' && st.open) { setOpen(false); return; }
+    if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && st.open && st.tour >= 0 && !e.ctrlKey && !e.metaKey && !e.altKey
+      && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) {
+      e.preventDefault();
+      st.tour = e.key === 'ArrowRight' ? Math.min(st.steps.length - 1, st.tour + 1) : Math.max(0, st.tour - 1);
+      render(); reveal(st.tour); return;
+    }
     if (e.key === '?' && !e.ctrlKey && !e.metaKey && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) { e.preventDefault(); setOpen(!st.open); }
   });
 
@@ -269,5 +282,7 @@
   if (view.dataset.ready) st.steps = currentSteps();
   if (st.open) { st.steps = currentSteps(); render(); }
 
-  window.PWGuide = { manual: () => MANUAL, pages: PAGES, open: () => setOpen(true, false), steps: () => currentSteps().map((s) => ({ sel: s.sel, title: s.title })) };
+  /** Opens the panel and starts the tour at step 1 (the Tour button on the Guide page). */
+  const startTour = () => { setOpen(true, false); if (st.steps.length) { st.tour = 0; render(); reveal(0); } };
+  window.PWGuide = { manual: () => MANUAL, pages: PAGES, open: () => setOpen(true, false), startTour, steps: () => currentSteps().map((s) => ({ sel: s.sel, title: s.title })) };
 })();

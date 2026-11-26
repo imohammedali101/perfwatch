@@ -769,9 +769,6 @@ page(/^\/reports$/, async () => {
       <div class="field" style="margin:0"><label for="ov-site">Site</label><select id="ov-site"><option value="">All sites</option>${sites.map((s) => `<option value="${esc(s)}">${esc(s.replace(/^https?:\/\//, ''))}</option>`).join('')}</select></div>
       <div class="field" style="margin:0"><label for="ov-plan">Plan</label><select id="ov-plan"><option value="">All plans</option>${plans.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
       <div class="field" style="margin:0"><label>&nbsp;</label><button class="primary" type="submit">Open overall report</button></div></form>
-  </section>
-  <section class="panel"><div class="panel-head"><div><h2>Import results from a remote agent</h2><p class="muted small">Bundles made by the GitHub Actions agent or a free cloud machine. Importing the same bundle twice is ignored.</p></div></div>
-    <div class="row"><input type="file" id="bundle" accept=".json,application/json" multiple style="max-width:340px"><button data-act="import">Import</button></div>
   </section>`;
   const picked = new Set();
   const mode = () => $('input[name="cmp-mode"]:checked').value;
@@ -805,16 +802,6 @@ page(/^\/reports$/, async () => {
     if ($('#ov-plan').value) q.set('plan', $('#ov-plan').value);
     location.hash = `#/report/overall/all?${q}`;
   });
-  S.actions.import = async () => {
-    const files = [...$('#bundle').files];
-    if (!files.length) return toast('Choose one or more bundle files first.', 'bad');
-    for (const f of files) {
-      try {
-        const r = await api('POST', '/api/import', JSON.parse(await f.text()));
-        toast(r.duplicate ? `${f.name}: already imported as batch #${r.id}.` : `${f.name}: imported as batch #${r.id} with ${r.measurements} measurements.`);
-      } catch (e) { toast(`${f.name}: ${e.message}`, 'bad'); }
-    }
-  };
 }, '/reports');
 
 page(/^\/phases\/(new|\d+)$/, async (id) => {
@@ -880,7 +867,8 @@ page(/^\/report\/(batch|phase|overall|compare)\/(\w+)$/, async (scope, id, q) =>
 // Guide (the manual; the Guide button and its page tips live in guide.js)
 // =====================================================================
 page(/^\/guide$/, async () => {
-  view.innerHTML = `<div class="page-head"><div><h1>Guide</h1><p>How to use PerfWatch and how to read what it shows. On any other page the Guide button (bottom right, or press ?) explains that page and can highlight its controls.</p></div></div>${window.PWGuide ? window.PWGuide.manual() : ''}`;
+  view.innerHTML = `<div class="page-head"><div><h1>Guide</h1><p>How to use PerfWatch and how to read what it shows. On any other page the Tour button (bottom right, or press ?) explains that page and can highlight its controls.</p></div><button class="primary" data-act="guide-tour">Tour</button></div>${window.PWGuide ? window.PWGuide.manual() : ''}`;
+  S.actions['guide-tour'] = () => window.PWGuide && window.PWGuide.startTour();
 }, '/guide');
 
 // =====================================================================

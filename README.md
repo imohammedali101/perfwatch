@@ -158,7 +158,7 @@ Download as **Markdown**, **JSON** (everything, for tools) or **CSV** (one row p
 
 ### Guide inside the app
 
-The **Guide** button (bottom right of every page, or press `?`) explains the page you are on in a few lines per control. Switch **Highlight** on to outline and number those controls on the page, or off to read the list only. **Start tour** walks through them one by one with a spotlight; `Esc` closes the guide. The **Guide** entry in the menu opens the full manual: quick start, how to read the Data quality labels and the verdicts (*Within noise*, *indicative*, *Not comparable*), the baseline, the load-test verdicts and a glossary. The guide text lives in `public/assets/guide.js`.
+The **Tour** button (bottom right of every page, or press `?`) explains the page you are on in a few lines per control. Switch **Highlight** on to outline and number those controls on the page, or off to read the list only. **Start tour** walks through them one by one with a spotlight; the right and left arrow keys go next and back, and **Close** or `Esc` closes it. The **Guide** entry in the menu opens the full manual (it has its own **Tour** button): quick start, how to read the Data quality labels and the verdicts (*Within noise*, *indicative*, *Not comparable*), the baseline, the load-test verdicts and a glossary. The guide text lives in `public/assets/guide.js`.
 
 ## Load tests (k6)
 
@@ -211,7 +211,7 @@ Changes are picked up by the next batch without a restart. For each region PerfW
 1. Put this folder in a GitHub repository.
 2. Edit `agent-plan.json` (pages, devices, networks, runs).
 3. Run the workflow `.github/workflows/remote-agent.yml` with *Run workflow* on GitHub. To run it every 6 hours, uncomment the `schedule` lines in the file.
-4. Download the `perfwatch-bundle` artifact and import it in **Reports and phases → Import results**. Importing the same bundle twice is ignored.
+4. Download the `perfwatch-bundle` artifact and import it with `node src/cli.js import <file>` (or `POST /api/import`). Importing the same bundle twice is ignored.
 
 The same agent runs on any machine:
 

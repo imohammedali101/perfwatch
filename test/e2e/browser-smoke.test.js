@@ -221,6 +221,24 @@ test('the Guide: every step finds its element, highlight toggles, the tour compl
         assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
       }
     }
+    // Arrow keys, the Tour name, the Close button, and the Tour button on the Guide page
+    at = 'tour keys';
+    await page.setViewport({ width: 1350, height: 900 });
+    assert.match(await page.$eval('#guide-btn', (b) => b.textContent), /Tour/);
+    assert.equal(await page.evaluate(() => location.hash), '#/guide'); // the loop above ended on the Guide page
+    await page.evaluate(() => { window.scrollTo(0, 0); });
+    await page.click('[data-act="guide-tour"]');
+    const stepNo = () => page.$eval('#guide-panel .guide-card .muted', (n) => Number(n.textContent.match(/Step (\d+)/)[1]));
+    assert.equal(await stepNo(), 1, 'the Tour button on the Guide page starts at step 1');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await stepNo(), 2, 'Right arrow goes next');
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await stepNo(), 1, 'Left arrow goes back');
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await stepNo(), 1, 'Left arrow stops at the first step');
+    await page.click('#guide-panel .guide-head button.small[data-g="close"]');
+    assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, 'Close hides the panel');
+    assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
     assert.deepEqual(problems, []);
   } catch (e) { await saveEvidence(page, 'guide', problems, e); throw e; }
   await page.close();
