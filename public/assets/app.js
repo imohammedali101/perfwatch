@@ -867,7 +867,7 @@ page(/^\/report\/(batch|phase|overall|compare)\/(\w+)$/, async (scope, id, q) =>
 // Guide (the manual; the Guide button and its page tips live in guide.js)
 // =====================================================================
 page(/^\/guide$/, async () => {
-  view.innerHTML = `<div class="page-head"><div><h1>Guide</h1><p>How to use PerfWatch and how to read what it shows. On any other page the Tour button (bottom right, or press ?) explains that page and can highlight its controls.</p></div><button class="primary" data-act="guide-tour">Take a Tour</button></div>${window.PWGuide ? window.PWGuide.manual() : ''}`;
+  view.innerHTML = `<div class="page-head"><div><h1>Guide</h1><p>How to use PerfWatch and how to read what it shows. Press Take a Tour for a walk through every page, with the controls highlighted as it goes.</p></div><button class="primary" data-act="guide-tour">Take a Tour</button></div>${window.PWGuide ? window.PWGuide.manual() : ''}`;
   S.actions['guide-tour'] = () => window.PWGuide && window.PWGuide.startTour('/');
 }, '/guide');
 

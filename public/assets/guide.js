@@ -1,4 +1,4 @@
-// In-app tour: a Tour button (bottom right) that explains the page you are on, can outline the controls it talks about
+// In-app tour: started only by Take a Tour on the Guide page; a panel (and a small Tour button, bottom right) exist only while it runs. It explains each page, can outline the controls it talks about
 // (Highlight on/off), and walks through them one by one (Start tour; Right/Left arrow keys go next/back). The full manual is the #/guide page.
 // Content is data below. A step whose element is absent on the current data (empty page, hidden field) is skipped.
 // A test (test/e2e/browser-smoke.test.js) opens every page and checks that each non-optional step still finds its element.
@@ -82,7 +82,7 @@
       { sel: '#s-tz', title: 'Default timezone', text: 'Used for new schedules and for the dates in reports.' },
       { sel: '[data-act="backup"]', title: 'Backup', text: 'Writes a complete, valid copy of the database now. A daily backup is also kept.' },
     ] },
-    { re: /^\/guide$/, name: 'Guide', intro: 'The full manual. The tour walks through its sections. On any other page the Tour button explains that page.', steps: [
+    { re: /^\/guide$/, name: 'Guide', intro: 'The full manual. The tour walks through its sections.', steps: [
       { sel: '#g-quick', title: 'Quick start', text: 'Four steps from a new plan to your first report.' },
       { sel: '#g-read', title: 'Reading a result', text: 'What each Data quality label means and what to do about it.' },
       { sel: '#g-verdict', title: 'Reading a verdict', text: 'Within noise, Better, Worse, indicative and Not comparable explained.' },
@@ -147,18 +147,18 @@
   // ---------- state ----------
   const load = () => { try { return JSON.parse(localStorage.getItem(STORE) || '{}'); } catch { return {}; } };
   const save = (patch) => { try { localStorage.setItem(STORE, JSON.stringify({ ...load(), ...patch })); } catch { /* storage unavailable */ } };
-  const st = { open: !!load().open, highlight: load().highlight !== false, steps: [], page: null, tour: -1, tourPages: [], tourAt: 0, moving: 0 };
+  const st = { open: false, // the tour starts only when asked (Take a Tour on the Guide page), never on its own
+     highlight: load().highlight !== false, steps: [], page: null, tour: -1, tourPages: [], tourAt: 0, moving: 0 };
   // One tour across the pages that need no database id, in menu order. It starts on the page you are on.
   const TOUR = ['/', '/plans', '/plans/new', '/results', '/load', '/load/new', '/reports', '/phases/new', '/settings', '/guide'];
 
   // ---------- elements ----------
   const el = (tag, attrs = {}, html = '') => { const n = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); n.innerHTML = html; return n; };
-  const btn = el('button', { type: 'button', id: 'guide-btn', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'guide-panel', title: 'Tour (press ?)' }, '<span aria-hidden="true">?</span> Tour');
+  const btn = el('button', { type: 'button', id: 'guide-btn', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'guide-panel', title: 'Restart the tour', hidden: '' }, '<span aria-hidden="true">?</span> Tour');
   const panel = el('section', { id: 'guide-panel', role: 'dialog', 'aria-label': 'Tour', 'aria-modal': 'false', tabindex: '-1', hidden: '' });
   const marks = el('div', { id: 'guide-marks', 'aria-hidden': 'true' });
   const spot = el('div', { id: 'guide-spot', 'aria-hidden': 'true', hidden: '' });
   document.body.append(marks, spot, panel, btn);
-  try { if (!localStorage.getItem(STORE + '-seen')) { btn.classList.add('pulse'); localStorage.setItem(STORE + '-seen', '1'); } } catch { /* ignore */ }
 
   const visible = (n) => n && n.getClientRects().length > 0 && getComputedStyle(n).visibility !== 'hidden';
   const pathOf = () => (location.hash || '#/').slice(1).split('?')[0];
@@ -215,6 +215,7 @@
   function render() {
     btn.setAttribute('aria-expanded', String(st.open));
     panel.hidden = !st.open;
+    btn.hidden = !st.open; // the Tour button exists only while a tour does
     btn.classList.toggle('on', st.open);
     if (!st.open) { clearMarks(); spot.hidden = true; return; }
     const page = st.page;
@@ -227,31 +228,20 @@
       const s = st.steps[st.tour], n = st.steps.length, multi = st.tourPages.length > 1, finish = st.tourAt >= st.tourPages.length - 1 && st.tour === n - 1;
       body = `<div class="guide-card"><div class="muted small">Step ${st.tour + 1} of ${n} on ${escText(page.name)}${multi ? ` (page ${st.tourAt + 1} of ${st.tourPages.length})` : ''}</div><h3>${escText(s.title)}</h3><p>${escText(s.text)}</p>
         <div class="guide-nav"><button type="button" class="small" data-g="prev" ${st.tour === 0 && st.tourAt === 0 ? 'disabled' : ''}>Back</button>
-        <button type="button" class="small primary" data-g="${finish ? 'end' : 'next'}">${finish ? 'Done' : 'Next'}</button>
-        <button type="button" class="small" data-g="end">Stop tour</button></div><p class="muted small">Tip: the &larr; and &rarr; keys go back and next.</p></div>`;
-    } else {
-      body = `<p class="small">${escText(page.intro)}</p>
-        ${st.steps.length ? `<div class="guide-actions"><button type="button" class="small primary" data-g="tour">Start tour</button></div>
-        <ol class="guide-list">${st.steps.map((s, i) => `<li><button type="button" data-g="step" data-i="${i}"><span class="guide-n">${i + 1}</span><span><strong>${escText(s.title)}</strong> ${escText(s.text)}</span></button></li>`).join('')}</ol>` : ''}`;
-    }
-    panel.innerHTML = `${head}<div class="guide-bar">${sw}<a href="#/guide" data-g="manual">Full guide</a></div>${body}`;
+        <button type="button" class="small primary" data-g="${finish ? 'end' : 'next'}">${finish ? 'Done' : 'Next'}</button></div>
+<p class="muted small">Tip: the &larr; and &rarr; keys go back and next.</p></div>`;
+    } else body = '';
+    panel.innerHTML = `${head}<div class="guide-bar">${sw}</div>${body}`;
     drawMarks();
     placeSpot();
   }
-  function setOpen(v, focus = true) {
-    st.open = v; save({ open: v });
-    if (v) { st.steps = currentSteps(); if (st.tour >= st.steps.length) st.tour = -1; }
-    else resetTour();
-    render();
-    if (focus) (v ? panel : btn).focus({ preventScroll: true });
-  }
-
   function resetTour() { st.tour = -1; st.tourPages = []; st.tourAt = 0; st.moving = 0; }
-  function endTour() { resetTour(); render(); }
+  /** Ends the tour: the panel and the Tour button go with it. */
+  function endTour() { resetTour(); st.open = false; render(); }
   /** Starts the tour at step 1 of a page (default: this one) and carries on through the pages after it. */
   function startTour(from) {
     const here = routeNow(), i = TOUR.indexOf(from || here);
-    st.open = true; save({ open: true });
+    st.open = true;
     st.tourPages = i >= 0 ? TOUR.slice(i) : [here];
     st.tourAt = 0; st.moving = 0; st.tour = -1;
     if (st.tourPages[0] !== here) { st.moving = 1; location.hash = '#' + st.tourPages[0]; render(); return; }
@@ -283,42 +273,37 @@
     render(); reveal(st.tour);
   }
 
-  btn.addEventListener('click', () => { if (st.steps.length) startTour(); else setOpen(true); });
+  btn.addEventListener('click', () => startTour());
   panel.addEventListener('click', (e) => {
     const t = e.target.closest('[data-g]');
     if (!t) return;
     const g = t.dataset.g;
-    if (g === 'close') return setOpen(false);
-    if (g === 'manual') { resetTour(); return; }
-    if (g === 'tour') return startTour();
+    if (g === 'close') return endTour();
     if (g === 'next') return go(1);
     if (g === 'prev') return go(-1);
     if (g === 'end') return endTour();
-    if (g === 'step') { const i = Number(t.dataset.i); if (!st.tourPages.length) st.tourPages = [routeNow()]; st.tour = i; render(); reveal(i); }
   });
   panel.addEventListener('change', (e) => {
     if (e.target.dataset.g === 'hl') { st.highlight = e.target.checked; save({ highlight: st.highlight }); render(); }
   });
   document.addEventListener('keydown', (e) => {
     const tag = (e.target.tagName || '').toLowerCase();
-    if (e.key === 'Escape' && st.open) { setOpen(false); return; }
+    if (e.key === 'Escape' && st.open) { endTour(); return; }
     if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && st.open && st.tour >= 0 && !e.ctrlKey && !e.metaKey && !e.altKey
       && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) {
       e.preventDefault();
       go(e.key === 'ArrowRight' ? 1 : -1); return;
     }
-    if (e.key === '?' && !e.ctrlKey && !e.metaKey && !['input', 'textarea', 'select'].includes(tag) && !e.target.isContentEditable) { e.preventDefault(); setOpen(!st.open); }
   });
 
   // The router sets data-ready after drawing each page and removes it before the next: re-read the page then.
   new MutationObserver(() => {
-    if (!view.dataset.ready) { st.steps = []; if (!st.moving) resetTour(); clearMarks(); spot.hidden = true; return; } // moving: the tour itself is changing page
+    if (!view.dataset.ready) { st.steps = []; if (!st.moving) { resetTour(); st.open = false; render(); } clearMarks(); spot.hidden = true; return; } // moving: the tour itself is changing page
     if (st.moving) return arrive();
     st.steps = currentSteps();
     if (st.open) render();
   }).observe(view, { attributes: true, attributeFilter: ['data-ready'] });
   if (view.dataset.ready) st.steps = currentSteps();
-  if (st.open) { st.steps = currentSteps(); render(); }
 
-  window.PWGuide = { manual: () => MANUAL, pages: PAGES, open: () => setOpen(true, false), startTour, steps: () => currentSteps().map((s) => ({ sel: s.sel, title: s.title })) };
+  window.PWGuide = { manual: () => MANUAL, pages: PAGES, startTour, steps: () => currentSteps().map((s) => ({ sel: s.sel, title: s.title })) };
 })();

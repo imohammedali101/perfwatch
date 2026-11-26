@@ -200,31 +200,31 @@ test('the Guide: every step finds its element, highlight toggles, the tour compl
         assert.ok(info.has, `${at}: no guide for this page`);
         assert.deepEqual(info.missing, [], `${at}: guide steps whose element is missing`);
         assert.deepEqual(info.shortText, [], `${at}: guide text too long`);
-        // open, highlight on, marks match the steps
-        if (!(await page.$eval('#guide-panel', (p) => !p.hidden))) await page.keyboard.press('?'); // the ? key opens the panel; the corner button starts a tour
-        assert.equal(await page.$eval('#guide-btn', (b) => b.getAttribute('aria-expanded')), 'true');
-        if (!(await page.$eval('#guide-panel input[data-g="hl"]', (i) => i.checked))) await page.click('#guide-panel input[data-g="hl"]');
-        assert.equal(await page.$$eval('.guide-badge', (b) => b.length), info.total, `${at}: one badge per visible step`);
-        await page.click('#guide-panel input[data-g="hl"]'); // off
-        assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0, `${at}: highlight off removes the marks`);
-        assert.equal(await page.$$eval('.guide-hl', (b) => b.length), 0);
-        await page.click('#guide-panel input[data-g="hl"]'); // on again
+        assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, `${at}: no tour until one is asked for`);
+        assert.equal(await page.$eval('#guide-btn', (b) => b.hidden), true, `${at}: no Tour button until one is asked for`);
         if (info.total) {
-          await page.click('#guide-panel [data-g="tour"]');
+          await page.evaluate(() => window.PWGuide.startTour()); // what Take a Tour does, from the page under test
+          assert.equal(await page.$eval('#guide-btn', (b) => b.getAttribute('aria-expanded')), 'true');
+          if (!(await page.$eval('#guide-panel input[data-g="hl"]', (i) => i.checked))) await page.click('#guide-panel input[data-g="hl"]');
+          assert.equal(await page.$$eval('.guide-badge', (b) => b.length), info.total, `${at}: one badge per visible step`);
+          await page.click('#guide-panel input[data-g="hl"]'); // off
+          assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0, `${at}: highlight off removes the marks`);
+          assert.equal(await page.$$eval('.guide-hl', (b) => b.length), 0);
+          await page.click('#guide-panel input[data-g="hl"]'); // on again
           for (let i = 0; i < info.total - 1; i++) await page.click('#guide-panel [data-g="next"]');
           assert.equal(await page.$eval('#guide-spot', (s) => s.hidden), false, `${at}: the tour spotlights the current step`);
-          await page.click('#guide-panel [data-g="end"]');
+          if (w === 390) assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)) <= 1, `${at}: guide open makes the page scroll sideways`);
+          await page.keyboard.press('Escape');
+          assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, `${at}: Esc ends the tour`);
+          assert.equal(await page.$eval('#guide-btn', (b) => b.hidden), true, `${at}: the Tour button goes with the tour`);
+          assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
         }
-        if (w === 390) assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)) <= 1, `${at}: guide open makes the page scroll sideways`);
-        await page.keyboard.press('Escape');
-        assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, `${at}: Esc closes the panel`);
-        assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
       }
     }
     // One tour across the pages: where it starts, how it moves, how it ends
     at = 'tour';
     await page.setViewport({ width: 1350, height: 900 });
-    assert.match(await page.$eval('#guide-btn', (b) => b.textContent), /Tour/);
+    assert.equal(await page.$eval('#guide-btn', (b) => b.hidden), true, 'no Tour button until a tour is asked for');
     const visit = async (h) => {
       const prev = await page.$eval('#view', (el) => el.dataset.ready || '');
       await page.evaluate((x) => { location.hash = x; }, h);
@@ -245,7 +245,8 @@ test('the Guide: every step finds its element, highlight toggles, the tour compl
     await page.keyboard.press('ArrowLeft'); assert.match(await label(), /Step 1 of/, 'Left stops at the very first step');
     // from Plans: starts at step 1 of Plans, the button restarts it, Next crosses into the next page and Back returns
     await visit('#/plans');
-    await page.click('#guide-btn'); await until(/Step 1 of \d+ on Plans \(page 1 of 9\)/);
+    await page.evaluate(() => window.PWGuide.startTour()); await until(/Step 1 of \d+ on Plans \(page 1 of 9\)/);
+    assert.match(await page.$eval('#guide-btn', (b) => b.textContent), /Tour/);
     await page.click('#guide-btn'); await until(/Step 1 of \d+ on Plans/);
     assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), false, 'pressing the Tour button again does not close it');
     const n = Number((await label()).match(/of (\d+) on/)[1]);
@@ -257,18 +258,22 @@ test('the Guide: every step finds its element, highlight toggles, the tour compl
     assert.equal(await hash(), '#/plans');
     // a hand-made page change ends the tour
     await visit('#/settings');
-    assert.equal(await page.$('#guide-panel .guide-card'), null, 'leaving by hand ends the tour');
+    assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, 'leaving by hand ends the tour');
     // the whole walk reaches the Guide page and Done ends it
     await visit('#/');
-    await page.click('#guide-btn'); await until(/on Overview/);
+    await page.evaluate(() => window.PWGuide.startTour()); await until(/on Overview/);
     for (let i = 0; i < 150 && !(await page.$('#guide-panel [data-g="end"].primary')); i++) { await page.keyboard.press('ArrowRight'); await new Promise((r) => setTimeout(r, 120)); }
     await until(/on Guide \(page 10 of 10\)/);
     assert.equal(await hash(), '#/guide');
     await page.click('#guide-panel [data-g="end"].primary');
-    assert.equal(await page.$('#guide-panel .guide-card'), null, 'Done ends the tour');
-    await page.click('#guide-btn'); await until(/on Guide/);
-    await page.click('#guide-panel .guide-head button.small[data-g="close"]');
-    assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, 'Close hides the panel');
+    assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, 'Done ends the tour');
+    assert.equal(await page.$('[data-g="end"]:not(.primary)'), null, 'no separate Stop tour button');
+    for (const sel of ['.guide-head button.small[data-g="close"]', '.guide-head .guide-x']) {
+      await page.evaluate(() => window.PWGuide.startTour()); await until(/on Guide/);
+      await page.click('#guide-panel ' + sel);
+      assert.equal(await page.$eval('#guide-panel', (p) => p.hidden), true, sel + ' ends the tour');
+      assert.equal(await page.$eval('#guide-btn', (b) => b.hidden), true, sel + ': the Tour button goes with the tour');
+    }
     assert.equal(await page.$$eval('.guide-badge', (b) => b.length), 0);
     assert.equal(await page.$eval('#guide-spot', (x) => x.hidden), true);
     assert.deepEqual(problems, []);
