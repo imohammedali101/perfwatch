@@ -596,7 +596,7 @@ page(/^\/results$/, async (q) => {
       <td>${esc(testLabel(g))}</td><td class="num">${g.n}${g.failed ? ` <span class="faint">(${g.failed} failed)</span>` : ''}</td>
       <td class="num">${fmtMetric('score', g.metrics.score.median)}</td>
       ${['lcp', 'tbt', 'cls'].map((m) => `<td class="num">${fmtMetric(m, g.metrics[m].median)} ${ratingPill(g.metrics[m].rating)}</td>`).join('')}
-      <td>${g.flags.length ? g.flags.map((f) => `<span class="pill ${f.level === 'bad' ? 'bad' : 'warn'}" title="${esc(f.text)}">${esc(f.text.split(':')[0].split('(')[0].trim())}</span>`).join(' ') : '<span class="pill ok">Reliable</span>'}</td></tr>`).join('')}
+      <td><div class="flags">${g.flags.length ? g.flags.map((f) => `<span class="pill ${f.level === 'bad' ? 'bad' : 'warn'}" title="${esc(f.text)}">${esc(f.short || f.text)}</span>`).join('') : '<span class="pill ok">Reliable</span>'}</div></td></tr>`).join('')}
     </tbody></table></div></section>
   <section class="panel"><div class="panel-head"><div><h2>${esc(testLabel(selected))}</h2><p class="muted small">${selected.batches} batch${selected.batches === 1 ? '' : 'es'}, ${selected.n} successful runs. Each point is one batch's median.</p></div>
     <div class="field" style="margin:0;min-width:220px"><label for="f-metric">Metric</label><select id="f-metric" data-filter="metric">${S.presets.coreMetrics.map((m) => `<option value="${m}" ${query.metric === m ? 'selected' : ''}>${esc(M[m].label)}</option>`).join('')}</select></div></div>
@@ -875,6 +875,13 @@ page(/^\/report\/(batch|phase|overall|compare)\/(\w+)$/, async (scope, id, q) =>
     ${scope === 'phase' ? `<a class="btn" href="#/phases/${id}">Edit phase</a>` : ''}</div></div>
     <section class="panel">${md(r.markdown)}</section>`;
 }, '/reports');
+
+// =====================================================================
+// Guide (the manual; the Guide button and its page tips live in guide.js)
+// =====================================================================
+page(/^\/guide$/, async () => {
+  view.innerHTML = `<div class="page-head"><div><h1>Guide</h1><p>How to use PerfWatch and how to read what it shows. On any other page the Guide button (bottom right, or press ?) explains that page and can highlight its controls.</p></div></div>${window.PWGuide ? window.PWGuide.manual() : ''}`;
+}, '/guide');
 
 // =====================================================================
 // Settings

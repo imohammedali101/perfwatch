@@ -270,21 +270,21 @@ function finishGroups(groups, settings) {
     const versions = [...g.versions];
     const attempts = g.okN + g.failedN;
     const flags = [];
-    if (g.okN < 3) flags.push({ level: 'bad', text: `Only ${g.okN} successful run${g.okN === 1 ? '' : 's'} (low confidence)` });
-    if (attempts && g.failedN / attempts > 0.2) flags.push({ level: 'bad', text: `${g.failedN} of ${attempts} attempts failed` });
-    else if (g.failedN) flags.push({ level: 'warn', text: `${g.failedN} of ${attempts} attempts failed and were retried or excluded` });
-    if (metrics.lcp.n >= 3 && metrics.lcp.cv > cvLimit) flags.push({ level: 'bad', text: `Unstable: LCP varies ${metrics.lcp.cv.toFixed(1)}% between runs (limit ${cvLimit}%)` });
-    if (metrics.score.n >= 3 && metrics.score.cv > cvLimit) flags.push({ level: 'warn', text: `Score varies ${metrics.score.cv.toFixed(1)}% between runs` });
-    if (versions.length > 1) flags.push({ level: 'warn', text: `Mixed Lighthouse versions (${versions.join(', ')}); results are not strictly comparable` });
+    if (g.okN < 3) flags.push({ level: 'bad', short: 'Low confidence', text: `Only ${g.okN} successful run${g.okN === 1 ? '' : 's'} (low confidence)` });
+    if (attempts && g.failedN / attempts > 0.2) flags.push({ level: 'bad', short: 'Many failures', text: `${g.failedN} of ${attempts} attempts failed` });
+    else if (g.failedN) flags.push({ level: 'warn', short: 'Retries', text: `${g.failedN} of ${attempts} attempts failed and were retried or excluded` });
+    if (metrics.lcp.n >= 3 && metrics.lcp.cv > cvLimit) flags.push({ level: 'bad', short: 'Unstable', text: `Unstable: LCP varies ${metrics.lcp.cv.toFixed(1)}% between runs (limit ${cvLimit}%)` });
+    if (metrics.score.n >= 3 && metrics.score.cv > cvLimit) flags.push({ level: 'warn', short: 'Score varies', text: `Score varies ${metrics.score.cv.toFixed(1)}% between runs` });
+    if (versions.length > 1) flags.push({ level: 'warn', short: 'Mixed Lighthouse', text: `Mixed Lighthouse versions (${versions.join(', ')}); results are not strictly comparable` });
     const benchMed = median(bench);
     const slowRuns = benchMed > 0 ? bench.filter((x) => Math.abs(x - benchMed) / benchMed > 0.2).length : 0;
-    if (slowRuns) flags.push({ level: 'warn', text: `${slowRuns} run${slowRuns === 1 ? '' : 's'} with test machine speed more than 20% from the median (busy host)` });
+    if (slowRuns) flags.push({ level: 'warn', short: 'Busy host', text: `${slowRuns} run${slowRuns === 1 ? '' : 's'} with test machine speed more than 20% from the median (busy host)` });
     const chromes = [...g.chromes];
-    if (chromes.length > 1) flags.push({ level: 'warn', text: `Mixed Chrome versions (${chromes.join(', ')}); results are not strictly comparable` });
+    if (chromes.length > 1) flags.push({ level: 'warn', short: 'Mixed Chrome', text: `Mixed Chrome versions (${chromes.join(', ')}); results are not strictly comparable` });
     const finals = [...g.finals];
-    if (finals.length > 1) flags.push({ level: 'warn', text: `Final page changed during this period (${finals.slice(0, 3).join(' → ')}); the trend may mix two different pages` });
+    if (finals.length > 1) flags.push({ level: 'warn', short: 'Page moved', text: `Final page changed during this period (${finals.slice(0, 3).join(' → ')}); the trend may mix two different pages` });
     const outliers = (metrics.lcp.outliers || 0) + (metrics.tbt.outliers || 0);
-    if (outliers) flags.push({ level: 'warn', text: `${outliers} outlier value${outliers === 1 ? '' : 's'} kept in the data (more than 2× the median)` });
+    if (outliers) flags.push({ level: 'warn', short: 'Outliers', text: `${outliers} outlier value${outliers === 1 ? '' : 's'} kept in the data (more than 2× the median)` });
     out.push({
       key: g.key, tool: g.tool, url: g.url, device: g.device, network: g.network, region: g.region,
       n: g.okN, failed: g.failedN, attempts, batches: g.batches.size,
