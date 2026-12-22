@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "chrome-launcher": "1.2.1",
-    "lighthouse": "13.5.0"
+    "lighthouse": "13.9.1"
   },
   "devDependencies": {
     "puppeteer-core": "25.13.0"
