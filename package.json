@@ -23,6 +23,6 @@
     "lighthouse": "13.5.0"
   },
   "devDependencies": {
-    "puppeteer-core": "25.13.0"
+    "puppeteer-core": "26.3.0"
   }
 }
