@@ -48,7 +48,7 @@ jobs:
           cache: npm
       - run: npm ci
       # Pinned k6, so a change in its summary format shows up here first (contract test).
-      - uses: grafana/setup-k6-action@43b9fc21641a76002687994433dd586f56e791b1 # v1.2.2
+      - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
         if: runner.os == 'Linux'
         with:
           k6-version: '1.8.1'
